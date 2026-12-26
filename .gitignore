@@ -6,8 +6,8 @@ coverage/
 *.log
 .env*
 !.env.example
-# Firefox profile backup archive contains saved passwords/cookies.
-# NEVER commit it (this repo is public); backups stay local-only unless
-# pushed to a separate private repo with FIREFOX_BACKUP_FILE overridden.
-firefox-profile.tar.gz
+# Firefox profile backup archive (firefox-profile.tar.gz at repo root)
+# contains saved passwords/cookies and IS tracked by
+# scripts/backup-firefox.sh — this repo is private. Never make it public
+# or share the archive. Only its transient temp files stay ignored.
 firefox-profile.tar.gz.tmp.*
