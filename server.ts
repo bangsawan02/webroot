@@ -68,6 +68,13 @@ import {
   startSyncRepo,
   stopKasmvncServer,
 } from './server/kasmvnc.ts';
+import {
+  buildGitOnDemandScript,
+  cancelGitOnDemandInstall,
+  getGitOnDemandState,
+  onGitOnDemandEvent,
+  startGitOnDemandInstall,
+} from './server/git-on-demand.ts';
 
 dotenv.config();
 
@@ -379,6 +386,7 @@ async function buildStatusPayload(forceDisk = false) {
     opencode: getOpencodeStatus(),
     opencodeServer: getOpencodeServerState(),
     kasmvnc: await refreshKasmvncRuntimeStatus(),
+    gitOnDemand: getGitOnDemandState(),
     sessions: listActiveSessions(),
   };
 }
@@ -678,6 +686,32 @@ async function startServer() {
     }
   });
 
+  // On-demand Git inside the VM (git-only subset of upstream on-demand.sh)
+  app.get('/api/vm/git/status', (_req, res) => {
+    res.json(getGitOnDemandState());
+  });
+
+  app.get('/api/vm/git/script', (_req, res) => {
+    res.json({
+      content: buildGitOnDemandScript(),
+      source: '/usr/local/bin/on-demand-git.sh',
+      fromNetwork: false,
+    });
+  });
+
+  app.post('/api/vm/git/on-demand', async (_req, res) => {
+    try {
+      const gitState = startGitOnDemandInstall();
+      res.status(202).json({ ok: true, gitOnDemand: gitState });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to start Git on-demand setup' });
+    }
+  });
+
+  app.post('/api/vm/git/on-demand/cancel', (_req, res) => {
+    res.json({ ok: cancelGitOnDemandInstall() });
+  });
+
   app.delete('/api/vm/kasmvnc', async (_req, res) => {
     try {
       const kasmState = await removeKasmvnc();
@@ -818,6 +852,10 @@ async function startServer() {
   });
 
   onKasmvncEvent((event, payload) => {
+    broadcastJson(allClients, { type: event, payload });
+  });
+
+  onGitOnDemandEvent((event, payload) => {
     broadcastJson(allClients, { type: event, payload });
   });
 

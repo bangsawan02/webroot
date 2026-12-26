@@ -166,6 +166,23 @@ export interface KasmvncState {
   firefoxBackup?: FirefoxBackupState;
 }
 
+export interface GitOnDemandLog {
+  ts: number;
+  line: string;
+}
+
+export interface GitOnDemandState {
+  vmInstalled: boolean;
+  gitInstalled: boolean;
+  gitVersion: string | null;
+  gitDir: string;
+  gitDirReady: boolean;
+  busy: boolean;
+  error: string | null;
+  lastResult: string | null;
+  logs: GitOnDemandLog[];
+}
+
 export interface VmStatus {
   installed: boolean;
   rootfsDir: string;
@@ -178,6 +195,7 @@ export interface VmStatus {
   opencode?: OpencodeState;
   opencodeServer?: OpencodeServerState;
   kasmvnc?: KasmvncState;
+  gitOnDemand?: GitOnDemandState;
   sessions: SessionInfo[];
 }
 
@@ -341,6 +359,13 @@ export const QUICK_COMMANDS: QuickCommand[] = [
     label: 'Install Tools Dasar',
     description: 'Pasang curl, wget, nano, git, dan ca-certificates',
     command: 'apt-get update && apt-get install -y curl wget nano git ca-certificates\n',
+  },
+  {
+    id: 'git-on-demand',
+    label: 'Git On-Demand (VM)',
+    description: 'Siapkan git + direktori /root/git + safe.directory di VM (script /usr/local/bin/on-demand-git.sh bila sudah dibuat tombol Git)',
+    command:
+      'test -x /usr/local/bin/on-demand-git.sh && sh /usr/local/bin/on-demand-git.sh || (mkdir -p /root/git && chmod 755 /root/git && (command -v git >/dev/null 2>&1 || (apt-get update && apt-get install -y git)) && (git config --global --get-all safe.directory 2>/dev/null | grep -qxF /root/git || git config --global --add safe.directory /root/git) && git --version)\n',
   },
   {
     id: 'disk-usage',

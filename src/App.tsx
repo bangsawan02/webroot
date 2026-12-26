@@ -6,7 +6,9 @@ import {
   Eraser,
   ExternalLink,
   FolderOpen,
+  GitBranch,
   Globe,
+  Loader2,
   Menu,
   Minus,
   Monitor,
@@ -197,6 +199,8 @@ export default function App() {
           setStatus((prev) => (prev ? { ...prev, opencodeServer: msg.payload as OpencodeServerState } : prev));
         } else if (type === 'kasmvnc:state' && msg.payload) {
           setStatus((prev) => (prev ? { ...prev, kasmvnc: msg.payload as KasmvncState } : prev));
+        } else if (type === 'git-on-demand:state' && msg.payload) {
+          setStatus((prev) => (prev ? { ...prev, gitOnDemand: msg.payload as VmStatus['gitOnDemand'] } : prev));
         } else if (type === 'vm:ready') {
           void fetchStatus(true);
           setFilesRefreshToken((n) => n + 1);
@@ -695,6 +699,24 @@ export default function App() {
       setActionError(err instanceof Error ? err.message : 'Gagal menyimpan file.');
       setEditorFile((prev) => (prev ? { ...prev, saving: false } : prev));
     }
+  };
+
+  const handleInstallGitOnDemand = async () => {
+    setActionError(null);
+    try {
+      const res = await fetch('/api/vm/git/on-demand', { method: 'POST' });
+      const data = (await res.json()) as { gitOnDemand?: VmStatus['gitOnDemand']; error?: string };
+      if (!res.ok) throw new Error(data.error || 'Gagal memulai setup Git on-demand.');
+      if (data.gitOnDemand) {
+        setStatus((prev) => (prev ? { ...prev, gitOnDemand: data.gitOnDemand } : prev));
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Gagal memulai setup Git on-demand.');
+    }
+  };
+
+  const handleCancelGitOnDemand = async () => {
+    await fetch('/api/vm/git/on-demand/cancel', { method: 'POST' });
   };
 
   const handleViewScript = async () => {
@@ -1347,6 +1369,66 @@ export default function App() {
 
                 {/* VM Maintenance Actions */}
                 <div className="space-y-2 pt-3 border-t border-slate-800/70">
+                  {isInstalled && (
+                    <div className="rounded-md border border-slate-800/80 bg-[#0B0F15] p-2.5 space-y-2">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="inline-flex items-center gap-1.5 text-slate-300">
+                          <GitBranch className="w-3.5 h-3.5 text-emerald-400" />
+                          Git (VM)
+                        </span>
+                        <span
+                          className={
+                            status?.gitOnDemand?.busy
+                              ? 'text-amber-400 font-medium'
+                              : status?.gitOnDemand?.gitInstalled
+                                ? 'text-emerald-400 font-medium'
+                                : 'text-slate-400'
+                          }
+                        >
+                          {status?.gitOnDemand?.busy
+                            ? 'Memasang...'
+                            : status?.gitOnDemand?.gitInstalled
+                              ? `Terpasang${status.gitOnDemand.gitVersion ? ` · ${status.gitOnDemand.gitVersion}` : ''}`
+                              : 'Belum terpasang'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-500 leading-snug">
+                        Direktori <code className="font-mono text-slate-300">{status?.gitOnDemand?.gitDir || '/root/git'}</code>
+                        : {status?.gitOnDemand?.gitDirReady ? 'siap' : 'belum dibuat'} · safe.directory otomatis.
+                      </p>
+                      {status?.gitOnDemand?.error && !status.gitOnDemand.busy && (
+                        <p className="text-[11px] text-red-400 leading-snug">{status.gitOnDemand.error}</p>
+                      )}
+                      {status?.gitOnDemand?.lastResult && !status.gitOnDemand.busy && (
+                        <p className="text-[11px] text-emerald-400 leading-snug">{status.gitOnDemand.lastResult}</p>
+                      )}
+                      {status?.gitOnDemand?.busy ? (
+                        <div className="flex items-center gap-1.5">
+                          <span className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md bg-slate-800 text-xs text-slate-200">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            Memasang git di VM...
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleCancelGitOnDemand()}
+                            className="px-2.5 py-1.5 rounded-md border border-red-900/70 hover:bg-red-950/60 text-xs font-medium text-red-300 transition-colors cursor-pointer"
+                          >
+                            Batal
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void handleInstallGitOnDemand()}
+                          className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-800/80 hover:bg-emerald-600 text-xs font-medium text-slate-100 transition-colors cursor-pointer"
+                        >
+                          <GitBranch className="w-3.5 h-3.5" />
+                          {status?.gitOnDemand?.gitInstalled ? 'Siapkan Ulang Git' : 'Pasang Git On-Demand'}
+                        </button>
+                      )}
+                    </div>
+                  )}
+
                   <button
                     type="button"
                     onClick={() => void handleViewScript()}
