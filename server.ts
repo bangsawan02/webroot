@@ -53,6 +53,7 @@ import {
 import {
   buildInstallScript as buildKasmvncInstallScript,
   cancelKasmvncInstall,
+  clearKasmvncProxyAuth,
   getKasmvncState,
   KASMVNC_UI_MOUNT,
   onKasmvncEvent,
@@ -382,10 +383,12 @@ async function waitUntil(predicate: () => boolean, timeoutMs: number): Promise<b
 // mematikan seluruhnya; tombol manual di UI tetap berfungsi sebagai
 // retry. Password KasmVNC untuk auto-install HANYA dari secret
 // server KASMVNC_PASSWORD (alias KASM_PASSWORD) yang di-set seperti
-// GH_TOKEN — tidak digenerate diam-diam. Bila secret belum di-set,
-// tahap desktop dilewati dan user memasang manual dari panel dengan
-// memasukkan password sendiri. Tunnel publik default mati untuk
-// auto-install (KASMVNC_AUTO_TUNNEL=1 untuk menyalakannya).
+// GH_TOKEN — tidak digenerate diam-diam. Secret itu hanya referensi
+// verifikasi: pengunjung tetap wajib mengetik password manual untuk
+// membuka sesi desktop (deployment ini public). Bila secret belum
+// di-set, tahap desktop dilewati dan user memasang manual dari panel
+// dengan memasukkan password sendiri. Tunnel publik default mati
+// untuk auto-install (KASMVNC_AUTO_TUNNEL=1 untuk menyalakannya).
 async function autoProvisionVm(reason: string): Promise<void> {
   if (process.env.VM_AUTO_INSTALL === '0') return;
   if (autoProvisionRunning || !isVmInstalled()) return;
@@ -419,6 +422,10 @@ async function autoProvisionVm(reason: string): Promise<void> {
             skipTunnel: process.env.KASMVNC_AUTO_TUNNEL !== '1',
           });
           await waitUntil(() => !getKasmvncState().installing, 30 * 60 * 1000);
+          // Installer menyimpan password sesi di memory server;
+          // kunci lagi segera setelah auto-install selesai agar
+          // pengunjung public wajib mengetik password manual.
+          clearKasmvncProxyAuth();
         } catch (err) {
           console.error('[auto-provision] tahap KasmVNC/XFCE/Firefox gagal:', err instanceof Error ? err.message : String(err));
         }
@@ -704,9 +711,9 @@ async function startServer() {
     try {
       const kasmUser = typeof req.body?.kasmUser === 'string' ? req.body.kasmUser : 'kasm';
       const kasmPass = typeof req.body?.kasmPass === 'string' ? req.body.kasmPass : '';
-      // Password boleh kosong dari form: setKasmvncProxyAuth()
-      // memakainya bila diisi manual, selain itu memakai secret
-      // server KASMVNC_PASSWORD, dan error jelas bila keduanya kosong.
+      // Password wajib diisi manual di form (gerbang untuk
+      // deployment public); setKasmvncProxyAuth() memverifikasinya
+      // terhadap secret server KASMVNC_PASSWORD bila di-set.
       const kasmState = await setKasmvncProxyAuth(kasmUser, kasmPass);
       res.json({ ok: true, kasmvnc: kasmState });
     } catch (err) {

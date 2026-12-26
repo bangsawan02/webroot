@@ -87,9 +87,10 @@ export function KasmVncPane({
 }: KasmVncPaneProps) {
   const [frameKey, setFrameKey] = useState(0);
   const [kasmUser, setKasmUser] = useState('kasm');
-  // Mulai kosong: user mengisi manual, atau kosongkan untuk memakai
-  // secret server KASMVNC_PASSWORD yang di-set seperti GH_TOKEN.
-  // Tombol "Acak Baru" tetap tersedia untuk generate yang terlihat.
+  // Mulai kosong: password wajib diketik manual (gerbang untuk
+  // deployment public) dan diverifikasi ke secret server
+  // KASMVNC_PASSWORD bila di-set. Tombol "Acak Baru" tetap tersedia
+  // untuk generate yang terlihat di form.
   const [kasmPass, setKasmPass] = useState('');
   const [routeName, setRouteName] = useState('kasmvnc');
   const [enableTunnel, setEnableTunnel] = useState(true);
@@ -580,12 +581,13 @@ export function KasmVncPane({
                     type="text"
                     value={kasmPass}
                     onChange={(e) => setKasmPass(e.target.value)}
-                    placeholder="Masukkan password manual, atau kosongkan untuk secret server"
+                    placeholder="Masukkan password manual untuk desktop"
                     className="w-full px-2.5 py-1.5 rounded-md bg-[#090C10] border border-slate-800 text-xs font-mono text-slate-100 focus:outline-none focus:border-emerald-500/70"
                   />
                   <p className="text-[11px] text-slate-500 leading-snug">
-                    Password yang sama dipakai untuk membuka desktop. Bisa juga di-set sekali sebagai secret server{' '}
-                    <code className="font-mono text-slate-300">KASMVNC_PASSWORD</code> (seperti GH_TOKEN), lalu field ini dikosongkan.
+                    Aplikasi ini public — password ini gerbangnya agar desktop tidak dipakai sembarang orang. Password yang
+                    sama wajib dimasukkan lagi tiap membuka sesi. Bila secret server{' '}
+                    <code className="font-mono text-slate-300">KASMVNC_PASSWORD</code> sudah di-set (seperti GH_TOKEN), isinya harus sama dengan secret itu.
                     {kasmvnc?.hasSecretPassword ? ' Secret server saat ini terdeteksi aktif.' : ''}
                   </p>
                 </div>
@@ -620,7 +622,7 @@ export function KasmVncPane({
               <div className="flex flex-wrap items-center justify-center gap-2.5">
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={busy || !kasmPass.trim()}
                   onClick={() => {
                     setSessionPass(kasmPass);
                     onInstall({
@@ -682,14 +684,16 @@ export function KasmVncPane({
                   placeholder="Password KasmVNC"
                   className="w-full px-3 py-2 rounded-md bg-[#090C10] border border-slate-800 text-xs text-slate-100 focus:outline-none focus:border-emerald-500/70"
                 />
-                {kasmvnc?.hasSecretPassword && (
-                  <p className="text-[11px] text-slate-500 leading-snug">
-                    Kosongkan untuk memakai secret server <code className="font-mono text-slate-300">KASMVNC_PASSWORD</code>.
-                  </p>
-                )}
+                <p className="text-[11px] text-slate-500 leading-snug">
+                  {kasmvnc?.hasSecretPassword ? (
+                    <>Password harus sama dengan secret server <code className="font-mono text-slate-300">KASMVNC_PASSWORD</code>.</>
+                  ) : (
+                    'Masukkan password yang diset saat install desktop.'
+                  )}
+                </p>
                 <button
                   type="button"
-                  disabled={busy || (!unlockPass.trim() && !kasmvnc?.hasSecretPassword)}
+                  disabled={busy || !unlockPass.trim()}
                   onClick={() => {
                     setSessionPass(unlockPass);
                     onUnlockProxy(effectiveUser, unlockPass);
@@ -755,7 +759,7 @@ export function KasmVncPane({
 
               <div className="w-full max-w-sm text-left space-y-1">
                 <label htmlFor="kasm-start-pass" className="block text-xs text-slate-400">
-                  Password KasmVNC{!kasmvnc?.hasSecretPassword ? ' (wajib bila secret server belum di-set)' : ' (opsional)'}
+                  Password KasmVNC (wajib untuk memulai desktop)
                 </label>
                 <input
                   id="kasm-start-pass"
@@ -767,9 +771,9 @@ export function KasmVncPane({
                 />
                 <p className="text-[11px] text-slate-500 leading-snug">
                   {kasmvnc?.hasSecretPassword ? (
-                    <>Password ini dipakai untuk sesi ini; kosongkan untuk memakai secret server <code className="font-mono text-slate-300">KASMVNC_PASSWORD</code>.</>
+                    <>Aplikasi ini public: password yang diketik di sini diverifikasi ke secret server <code className="font-mono text-slate-300">KASMVNC_PASSWORD</code> sebelum desktop dibuka.</>
                   ) : (
-                    <>Tidak ada secret server. Set <code className="font-mono text-slate-300">KASMVNC_PASSWORD</code> seperti GH_TOKEN agar tidak perlu memasukkan password tiap memulai desktop, atau isi manual di sini.</>
+                    <>Aplikasi ini public. Set <code className="font-mono text-slate-300">KASMVNC_PASSWORD</code> seperti GH_TOKEN sebagai password acuan, lalu masukkan password yang sama di sini tiap memulai desktop.</>
                   )}
                 </p>
               </div>
@@ -777,7 +781,7 @@ export function KasmVncPane({
               <div className="flex flex-wrap items-center justify-center gap-2.5">
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={busy || !unlockPass.trim()}
                   onClick={() => {
                     setSessionPass(unlockPass.trim() || null);
                     onStartServer({ kasmPass: unlockPass.trim() || undefined, skipTunnel: !enableTunnel });

@@ -901,28 +901,41 @@ function sanitizePassword(raw: string | undefined): string {
   return trimmed;
 }
 
-// Password KasmVNC sengaja TIDAK digenerate diam-diam di jalur
-// install/start/auth: urutannya password yang dimasukkan manual oleh
-// user (form UI) > secret server KASMVNC_PASSWORD (alias
-// KASM_PASSWORD), yang di-set di Secrets panel prod seperti GH_TOKEN
-// dan tidak pernah disimpan di git/disk. Kosong di keduanya berarti
-// caller wajib meminta input manual — bukan menebak password acak.
+// Deployment ini PUBLIC: password KasmVNC adalah gerbang sesi
+// desktop agar tidak dipakai sembarang pengunjung. Karena itu
+// password TIDAK PERNAH dipakai otomatis dari secret — secret
+// server KASMVNC_PASSWORD (alias KASM_PASSWORD, di-set di Secrets
+// panel seperti GH_TOKEN, tidak di-commit) hanya berfungsi sebagai
+// REFERENSI: password yang dimasukkan manual oleh pengunjung harus
+// sama dengan secret (bila secret di-set) sebelum sesi dibuka.
+// Tanpa secret, password manual dari form install berlaku dan
+// diverifikasi terhadap kasmpasswd di VM lewat probe sesi.
 export function hasKasmvncSecretPassword(): boolean {
   return Boolean((process.env.KASMVNC_PASSWORD || process.env.KASM_PASSWORD || '').trim());
 }
 
-function resolveKasmPassword(explicit?: string | null): string | null {
-  const manual = (explicit || '').trim();
-  if (manual) return sanitizePassword(manual);
+function secretMatches(manual: string): boolean {
   const secret = (process.env.KASMVNC_PASSWORD || process.env.KASM_PASSWORD || '').trim();
-  if (secret) {
-    try {
-      return sanitizePassword(secret);
-    } catch {
-      throw new Error('Secret server KASMVNC_PASSWORD tidak valid (6-64 karakter; huruf, angka, dan simbol umum saja). Perbaiki secret-nya seperti GH_TOKEN, atau isi password manual.');
-    }
+  if (!secret) return true;
+  const a = Buffer.from(manual, 'utf8');
+  const b = Buffer.from(secret, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function requireManualKasmPassword(explicit?: string | null): string {
+  const manual = (explicit || '').trim();
+  if (!manual) {
+    throw new Error('Password KasmVNC wajib dimasukkan manual untuk membuka desktop.');
   }
-  return null;
+  if (!secretMatches(manual)) {
+    throw new Error('Password KasmVNC salah.');
+  }
+  return sanitizePassword(manual);
+}
+
+export function clearKasmvncProxyAuth(): void {
+  runtime.kasmPass = null;
+  emitState();
 }
 
 function runVmCommand(
@@ -963,10 +976,7 @@ export async function startKasmvncInstall(opts: KasmvncInstallOptions = {}): Pro
 
   const kasmUser = sanitizeSafeIdentifier(opts.kasmUser, 'kasm');
   const routeName = sanitizeSafeIdentifier(opts.routeName, 'kasmvnc');
-  const kasmPass = resolveKasmPassword(opts.kasmPass);
-  if (!kasmPass) {
-    throw new Error('Password KasmVNC wajib diisi manual di form, atau set secret server KASMVNC_PASSWORD (seperti GH_TOKEN) terlebih dahulu.');
-  }
+  const kasmPass = requireManualKasmPassword(opts.kasmPass);
   const skipTunnel = Boolean(opts.skipTunnel);
 
   const token = ++runtime.opToken;
@@ -1096,14 +1106,12 @@ export async function startKasmvncServer(opts: KasmvncInstallOptions = {}): Prom
   const kasmUser = opts.kasmUser ? sanitizeSafeIdentifier(opts.kasmUser, 'kasm') : meta?.kasmUser || runtime.kasmUser || 'kasm';
   const routeName = opts.routeName ? sanitizeSafeIdentifier(opts.routeName, 'kasmvnc') : meta?.routeName || 'kasmvnc';
   if (opts.kasmPass && opts.kasmPass.trim()) {
-    runtime.kasmPass = sanitizePassword(opts.kasmPass);
-  } else {
-    // Mulai desktop tanpa password manual di form: pakai secret
-    // server bila di-set, supaya sesi proxy langsung terhubung
-    // tanpa prompt unlock. Tanpa secret, panel akan meminta
-    // password manual saat membuka sesi.
-    const secretPass = resolveKasmPassword(null);
-    if (secretPass) runtime.kasmPass = secretPass;
+    // Password yang diketik manual di form start: gerbangnya.
+    // Diverifikasi ke secret server bila secret di-set; secret
+    // TIDAK PERNAH dipakai otomatis menggantikan input manual,
+    // kalau begitu siapa pun yang membuka URL public langsung
+    // masuk tanpa tahu password.
+    runtime.kasmPass = requireManualKasmPassword(opts.kasmPass);
   }
   runtime.kasmUser = kasmUser;
 
@@ -1187,6 +1195,9 @@ export async function stopKasmvncServer(): Promise<KasmvncState> {
 
   runtime.serverStatus = 'stopped';
   runtime.error = null;
+  // Kunci lagi sesinya: start berikutnya wajib memasukkan password
+  // manual lagi (bukan memakai password sesi sebelumnya).
+  runtime.kasmPass = null;
   pushLog('system', 'KasmVNC dihentikan.');
   emitState();
 
@@ -1206,10 +1217,7 @@ export async function stopKasmvncServer(): Promise<KasmvncState> {
 
 export async function setKasmvncProxyAuth(user: string, pass: string): Promise<KasmvncState> {
   const cleanUser = sanitizeSafeIdentifier(user, 'kasm');
-  const cleanPass = resolveKasmPassword(pass);
-  if (!cleanPass) {
-    throw new Error('Password KasmVNC wajib diisi, atau set secret server KASMVNC_PASSWORD (seperti GH_TOKEN).');
-  }
+  const cleanPass = requireManualKasmPassword(pass);
   const prevUser = runtime.kasmUser;
   const prevPass = runtime.kasmPass;
   runtime.kasmUser = cleanUser;
