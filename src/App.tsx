@@ -9,6 +9,7 @@ import {
   Globe,
   Menu,
   Minus,
+  Monitor,
   Play,
   Plus,
   RefreshCw,
@@ -24,6 +25,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { FileExplorer } from './components/FileExplorer';
+import { KasmVncPane } from './components/KasmVncPane';
 import { OpencodeWebPane } from './components/OpencodeWebPane';
 import { SetupScreen } from './components/SetupScreen';
 import { TerminalPane } from './components/TerminalPane';
@@ -35,6 +37,7 @@ import {
   type ClientTab,
   type DistroId,
   type EnginePreference,
+  type KasmvncState,
   type OpencodeServerState,
   type OpencodeState,
   type TermThemeId,
@@ -74,8 +77,9 @@ export default function App() {
   const [filesRefreshToken, setFilesRefreshToken] = useState(0);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState(false);
-  const [viewMode, setViewMode] = useState<'terminal' | 'opencode'>('terminal');
+  const [viewMode, setViewMode] = useState<'terminal' | 'opencode' | 'desktop'>('terminal');
   const [opencodeServerBusy, setOpencodeServerBusy] = useState(false);
+  const [kasmBusy, setKasmBusy] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   // Modals
@@ -191,6 +195,8 @@ export default function App() {
           setStatus((prev) => (prev ? { ...prev, opencode: msg.payload as OpencodeState } : prev));
         } else if (type === 'opencode-server:state' && msg.payload) {
           setStatus((prev) => (prev ? { ...prev, opencodeServer: msg.payload as OpencodeServerState } : prev));
+        } else if (type === 'kasmvnc:state' && msg.payload) {
+          setStatus((prev) => (prev ? { ...prev, kasmvnc: msg.payload as KasmvncState } : prev));
         } else if (type === 'vm:ready') {
           void fetchStatus(true);
           setFilesRefreshToken((n) => n + 1);
@@ -369,11 +375,15 @@ export default function App() {
     }
   };
 
-  const handleStartOpencodeServer = async () => {
+  const handleStartOpencodeServer = async (scope?: 'host' | 'vm') => {
     setActionError(null);
     setOpencodeServerBusy(true);
     try {
-      const res = await fetch('/api/vm/opencode/server/start', { method: 'POST' });
+      const res = await fetch('/api/vm/opencode/server/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(scope ? { scope } : {}),
+      });
       const data = (await res.json()) as { opencodeServer?: OpencodeServerState; error?: string };
       if (!res.ok) throw new Error(data.error || 'Gagal menjalankan OpenCode WebUI.');
       if (data.opencodeServer) {
@@ -403,11 +413,15 @@ export default function App() {
     }
   };
 
-  const handleRestartOpencodeServer = async () => {
+  const handleRestartOpencodeServer = async (scope?: 'host' | 'vm') => {
     setActionError(null);
     setOpencodeServerBusy(true);
     try {
-      const res = await fetch('/api/vm/opencode/server/restart', { method: 'POST' });
+      const res = await fetch('/api/vm/opencode/server/restart', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(scope ? { scope } : {}),
+      });
       const data = (await res.json()) as { opencodeServer?: OpencodeServerState; error?: string };
       if (!res.ok) throw new Error(data.error || 'Gagal memulai ulang OpenCode WebUI.');
       if (data.opencodeServer) {
@@ -425,6 +439,158 @@ export default function App() {
     if (window.innerWidth < 1024) setSidebarOpen(false);
     if (status?.opencode?.installed && (!status.opencodeServer || status.opencodeServer.status === 'stopped' || status.opencodeServer.status === 'error')) {
       void handleStartOpencodeServer();
+    }
+  };
+
+  const handleInstallKasmvnc = async (opts: {
+    kasmUser: string;
+    kasmPass: string;
+    routeName: string;
+    skipTunnel: boolean;
+  }) => {
+    setActionError(null);
+    setKasmBusy(true);
+    try {
+      const res = await fetch('/api/vm/kasmvnc/install', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(opts),
+      });
+      const data = (await res.json()) as { kasmvnc?: KasmvncState; error?: string };
+      if (!res.ok) throw new Error(data.error || 'Gagal memulai instalasi KasmVNC.');
+      if (data.kasmvnc) {
+        setStatus((prev) => (prev ? { ...prev, kasmvnc: data.kasmvnc } : prev));
+      }
+      setViewMode('desktop');
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Gagal memulai instalasi KasmVNC.');
+    } finally {
+      setKasmBusy(false);
+    }
+  };
+
+  const handleCancelKasmvnc = async () => {
+    await fetch('/api/vm/kasmvnc/cancel', { method: 'POST' });
+  };
+
+  const handleStartKasmvnc = async (opts?: { kasmUser?: string; kasmPass?: string; skipTunnel?: boolean }) => {
+    setActionError(null);
+    setKasmBusy(true);
+    try {
+      const res = await fetch('/api/vm/kasmvnc/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(opts || {}),
+      });
+      const data = (await res.json()) as { kasmvnc?: KasmvncState; error?: string };
+      if (!res.ok) throw new Error(data.error || 'Gagal menjalankan KasmVNC.');
+      if (data.kasmvnc) {
+        setStatus((prev) => (prev ? { ...prev, kasmvnc: data.kasmvnc } : prev));
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Gagal menjalankan KasmVNC.');
+    } finally {
+      setKasmBusy(false);
+    }
+  };
+
+  const handleStopKasmvnc = async () => {
+    setActionError(null);
+    setKasmBusy(true);
+    try {
+      const res = await fetch('/api/vm/kasmvnc/stop', { method: 'POST' });
+      const data = (await res.json()) as { kasmvnc?: KasmvncState; error?: string };
+      if (!res.ok) throw new Error(data.error || 'Gagal menghentikan KasmVNC.');
+      if (data.kasmvnc) {
+        setStatus((prev) => (prev ? { ...prev, kasmvnc: data.kasmvnc } : prev));
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Gagal menghentikan KasmVNC.');
+    } finally {
+      setKasmBusy(false);
+    }
+  };
+
+  const handleUnlockKasmvnc = async (kasmUser: string, kasmPass: string) => {
+    setActionError(null);
+    setKasmBusy(true);
+    try {
+      const res = await fetch('/api/vm/kasmvnc/auth', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kasmUser, kasmPass }),
+      });
+      const data = (await res.json()) as { kasmvnc?: KasmvncState; error?: string };
+      if (!res.ok) throw new Error(data.error || 'Gagal menyambung proxy KasmVNC.');
+      if (data.kasmvnc) {
+        setStatus((prev) => (prev ? { ...prev, kasmvnc: data.kasmvnc } : prev));
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Gagal menyambung proxy KasmVNC.');
+    } finally {
+      setKasmBusy(false);
+    }
+  };
+
+  const handleResetKasmvncPassword = async (kasmUser?: string, kasmPass?: string): Promise<string | null> => {
+    setActionError(null);
+    setKasmBusy(true);
+    try {
+      const res = await fetch('/api/vm/kasmvnc/password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kasmUser, kasmPass }),
+      });
+      const data = (await res.json()) as { kasmvnc?: KasmvncState; kasmPass?: string; error?: string };
+      if (!res.ok) throw new Error(data.error || 'Gagal memperbarui password KasmVNC.');
+      if (data.kasmvnc) {
+        setStatus((prev) => (prev ? { ...prev, kasmvnc: data.kasmvnc } : prev));
+      }
+      return data.kasmPass || null;
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Gagal memperbarui password KasmVNC.');
+      return null;
+    } finally {
+      setKasmBusy(false);
+    }
+  };
+
+  const handleRemoveKasmvnc = async () => {
+    setActionError(null);
+    setKasmBusy(true);
+    try {
+      const res = await fetch('/api/vm/kasmvnc', { method: 'DELETE' });
+      const data = (await res.json()) as { kasmvnc?: KasmvncState; error?: string };
+      if (!res.ok) throw new Error(data.error || 'Gagal menghapus KasmVNC.');
+      if (data.kasmvnc) {
+        setStatus((prev) => (prev ? { ...prev, kasmvnc: data.kasmvnc } : prev));
+      }
+      if (viewMode === 'desktop') setViewMode('terminal');
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Gagal menghapus KasmVNC.');
+    } finally {
+      setKasmBusy(false);
+    }
+  };
+
+  const handleViewKasmvncScript = async () => {
+    setScriptModal({ loading: true, content: '', source: '', fromNetwork: false });
+    try {
+      const res = await fetch('/api/vm/kasmvnc/script');
+      const data = (await res.json()) as { content?: string; source?: string; fromNetwork?: boolean };
+      setScriptModal({
+        loading: false,
+        content: data.content || '',
+        source: data.source || '/usr/local/bin/install-kasmvnc-xfce-firefox.sh',
+        fromNetwork: Boolean(data.fromNetwork),
+      });
+    } catch {
+      setScriptModal({
+        loading: false,
+        content: '# Gagal memuat skrip KasmVNC',
+        source: '/usr/local/bin/install-kasmvnc-xfce-firefox.sh',
+        fromNetwork: false,
+      });
     }
   };
 
@@ -576,6 +742,26 @@ export default function App() {
                   }`}
                 />
                 OpenCode
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('desktop')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium transition-colors shrink-0 whitespace-nowrap cursor-pointer ${
+                  viewMode === 'desktop'
+                    ? 'bg-[#17202C] text-slate-50 border border-slate-700/80'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50 border border-transparent'
+                }`}
+              >
+                <Monitor
+                  className={`w-3.5 h-3.5 ${
+                    status?.kasmvnc?.serverStatus === 'running'
+                      ? 'text-emerald-400'
+                      : status?.kasmvnc?.installing || status?.kasmvnc?.serverStatus === 'starting'
+                        ? 'text-amber-400'
+                        : 'text-slate-400'
+                  }`}
+                />
+                Desktop
               </button>
               {tabs.map((tab) => {
                 const isActive = viewMode === 'terminal' && tab.id === activeTabId;
@@ -976,6 +1162,130 @@ export default function App() {
                   </div>
                 )}
 
+                {/* Desktop XFCE + Firefox + KasmVNC + OpenTunnel On-Demand */}
+                {isInstalled && (
+                  <div className="space-y-2.5 pt-3 border-t border-slate-800/70">
+                    <div className="flex items-center justify-between gap-2">
+                      <h2 className="text-xs font-semibold text-slate-300">Desktop (XFCE + Firefox)</h2>
+                      <button
+                        type="button"
+                        onClick={() => void handleViewKasmvncScript()}
+                        className="text-[11px] text-slate-500 hover:text-emerald-400 transition-colors cursor-pointer"
+                      >
+                        Skrip
+                      </button>
+                    </div>
+
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-slate-500">Status</span>
+                      <span
+                        className={
+                          status?.kasmvnc?.serverStatus === 'running'
+                            ? 'text-emerald-400 font-medium'
+                            : status?.kasmvnc?.installing || status?.kasmvnc?.serverStatus === 'starting'
+                              ? 'text-amber-400 font-medium'
+                              : status?.kasmvnc?.installed
+                                ? 'text-slate-200 font-medium'
+                                : 'text-slate-400'
+                        }
+                      >
+                        {status?.kasmvnc?.installing
+                          ? `Memasang ${status.kasmvnc.step}/8 (${status.kasmvnc.progress}%)`
+                          : status?.kasmvnc?.serverStatus === 'running'
+                            ? `Aktif · :${status.kasmvnc.display}`
+                            : status?.kasmvnc?.installed
+                              ? 'Terpasang · Berhenti'
+                              : 'Belum terpasang'}
+                      </span>
+                    </div>
+
+                    {status?.kasmvnc?.installing && (
+                      <div className="h-1.5 w-full rounded-full bg-slate-900 overflow-hidden">
+                        <div
+                          className="h-full bg-emerald-500 transition-all duration-200"
+                          style={{ width: `${Math.max(4, Math.min(100, status.kasmvnc.progress))}%` }}
+                        />
+                      </div>
+                    )}
+
+                    {status?.kasmvnc?.publicUrl && (
+                      <a
+                        href={status.kasmvnc.publicUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="flex items-center justify-between gap-1.5 px-2 py-1 rounded bg-[#090C10] border border-slate-800 text-[11px] font-mono text-emerald-400 hover:border-emerald-500/60 truncate"
+                      >
+                        <span className="truncate">{status.kasmvnc.publicUrl}</span>
+                        <ExternalLink className="w-3 h-3 shrink-0" />
+                      </a>
+                    )}
+
+                    {status?.kasmvnc?.error && !status.kasmvnc.installing && (
+                      <p className="text-[11px] text-red-400 leading-snug">{status.kasmvnc.error}</p>
+                    )}
+
+                    {status?.kasmvnc?.installing ? (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setViewMode('desktop');
+                            if (window.innerWidth < 1024) setSidebarOpen(false);
+                          }}
+                          className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 transition-colors cursor-pointer"
+                        >
+                          Lihat Log
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleCancelKasmvnc()}
+                          className="px-2.5 py-1.5 rounded-md border border-red-900/70 hover:bg-red-950/60 text-xs font-medium text-red-300 transition-colors cursor-pointer"
+                        >
+                          Batal
+                        </button>
+                      </div>
+                    ) : status?.kasmvnc?.installed ? (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setViewMode('desktop');
+                            if (window.innerWidth < 1024) setSidebarOpen(false);
+                            if (status.kasmvnc?.serverStatus !== 'running') {
+                              void handleStartKasmvnc();
+                            }
+                          }}
+                          className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white transition-colors cursor-pointer"
+                        >
+                          <Monitor className="w-3.5 h-3.5" />
+                          {status?.kasmvnc?.serverStatus === 'running' ? 'Buka Desktop' : 'Jalankan Desktop'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={kasmBusy}
+                          onClick={() => void handleRemoveKasmvnc()}
+                          title="Hapus KasmVNC + XFCE + Firefox"
+                          className="inline-flex items-center justify-center px-2.5 py-1.5 rounded-md border border-slate-700 hover:bg-slate-800 disabled:opacity-50 text-xs text-slate-300 transition-colors cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setViewMode('desktop');
+                          if (window.innerWidth < 1024) setSidebarOpen(false);
+                        }}
+                        className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-800/80 hover:bg-emerald-600 text-xs font-medium text-slate-100 transition-colors cursor-pointer"
+                      >
+                        <Monitor className="w-3.5 h-3.5" />
+                        Pasang KasmVNC + XFCE
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 {/* VM Maintenance Actions */}
                 <div className="space-y-2 pt-3 border-t border-slate-800/70">
                   <button
@@ -1139,9 +1449,24 @@ export default function App() {
                 busy={opencodeServerBusy}
                 onInstallOpencode={() => void handleInstallOpencode()}
                 onCancelInstall={() => void handleCancelOpencode()}
-                onStartServer={() => void handleStartOpencodeServer()}
+                onStartServer={(scope) => void handleStartOpencodeServer(scope)}
                 onStopServer={() => void handleStopOpencodeServer()}
-                onRestartServer={() => void handleRestartOpencodeServer()}
+                onRestartServer={(scope) => void handleRestartOpencodeServer(scope)}
+                onSwitchToTerminal={() => setViewMode('terminal')}
+              />
+
+              {/* On-Demand KasmVNC + XFCE + Firefox Desktop */}
+              <KasmVncPane
+                active={viewMode === 'desktop'}
+                kasmvnc={status?.kasmvnc}
+                busy={kasmBusy}
+                onInstall={(opts) => void handleInstallKasmvnc(opts)}
+                onCancelInstall={() => void handleCancelKasmvnc()}
+                onStartServer={(opts) => void handleStartKasmvnc(opts)}
+                onStopServer={() => void handleStopKasmvnc()}
+                onUnlockProxy={(u, p) => void handleUnlockKasmvnc(u, p)}
+                onResetPassword={(u, p) => handleResetKasmvncPassword(u, p)}
+                onViewScript={() => void handleViewKasmvncScript()}
                 onSwitchToTerminal={() => setViewMode('terminal')}
               />
             </div>

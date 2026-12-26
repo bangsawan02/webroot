@@ -18,9 +18,9 @@ interface OpencodeWebPaneProps {
   busy: boolean;
   onInstallOpencode: () => void;
   onCancelInstall: () => void;
-  onStartServer: () => void;
+  onStartServer: (scope?: 'host' | 'vm') => void;
   onStopServer: () => void;
-  onRestartServer: () => void;
+  onRestartServer: (scope?: 'host' | 'vm') => void;
   onSwitchToTerminal: () => void;
 }
 
@@ -39,6 +39,7 @@ export function OpencodeWebPane({
   const [frameKey, setFrameKey] = useState(0);
   const installed = Boolean(opencode?.installed);
   const serverStatus = serverState?.status || 'stopped';
+  const currentScope: 'host' | 'vm' = serverState?.scope || 'host';
   const mountPath = serverState?.mountPath || '/opencode-ui/';
   const logs = serverState?.logs || [];
 
@@ -77,12 +78,32 @@ export function OpencodeWebPane({
               <span aria-hidden="true" className="hidden sm:inline">
                 ·
               </span>
-              <span className="hidden sm:inline font-mono text-slate-500 truncate">{mountPath}</span>
+              <span className="hidden sm:inline font-mono text-slate-400 truncate">
+                {currentScope === 'host' ? 'Host (luar PRoot)' : 'VM (dalam PRoot)'}
+              </span>
             </>
           )}
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
+          {installed && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                const nextScope = currentScope === 'host' ? 'vm' : 'host';
+                if (serverStatus === 'running' || serverStatus === 'starting') {
+                  onRestartServer(nextScope);
+                } else {
+                  onStartServer(nextScope);
+                }
+              }}
+              title="Ganti cakupan akses OpenCode antara Host (di luar PRoot) dan VM (di dalam PRoot)"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-800 hover:bg-slate-800 disabled:opacity-50 text-slate-300 transition-colors cursor-pointer whitespace-nowrap font-mono"
+            >
+              <span>{currentScope === 'host' ? 'Mode: Host' : 'Mode: VM'}</span>
+            </button>
+          )}
           {serverStatus === 'running' && (
             <>
               <button
@@ -97,7 +118,7 @@ export function OpencodeWebPane({
               <button
                 type="button"
                 disabled={busy}
-                onClick={onRestartServer}
+                onClick={() => onRestartServer()}
                 title="Restart opencode serve"
                 className="inline-flex items-center gap-1 px-2 py-1 rounded hover:bg-slate-800 disabled:opacity-50 text-slate-400 hover:text-slate-100 transition-colors cursor-pointer whitespace-nowrap"
               >
@@ -130,7 +151,7 @@ export function OpencodeWebPane({
             <button
               type="button"
               disabled={busy}
-              onClick={onStartServer}
+              onClick={() => onStartServer()}
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-medium transition-colors cursor-pointer whitespace-nowrap"
             >
               <Play className="w-3 h-3" />
@@ -253,7 +274,7 @@ export function OpencodeWebPane({
                 </h2>
                 <p className="text-sm text-slate-400 leading-relaxed">
                   Jalankan antarmuka web resmi bawaan <code className="font-mono text-slate-200 text-xs">opencode serve</code>{' '}
-                  langsung di dalam VM Ubuntu 22.04 dan tampilkan penuh di sini tanpa login manual.
+                  langsung di host (mengakses direktori di luar PRoot dan rootfs VM) atau di dalam VM PRoot.
                 </p>
               </div>
 
@@ -267,7 +288,7 @@ export function OpencodeWebPane({
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={onStartServer}
+                  onClick={() => onStartServer('host')}
                   className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white transition-colors cursor-pointer"
                 >
                   <Play className="w-3.5 h-3.5" />

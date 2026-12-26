@@ -317,7 +317,7 @@ function ensureRootfsShellProfile(): void {
 export HOME=/root
 export TERM=\${TERM:-xterm-256color}
 export COLORTERM=truecolor
-export PATH=/root/.opencode/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH=/root/.opencode/bin:/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export LANG=C.UTF-8
 alias ll='ls -alF --color=auto'
 alias la='ls -A --color=auto'
@@ -724,7 +724,16 @@ export function wipeVmSync(): void {
   emit('install:state', getInstallSnapshot());
 }
 
-export function buildShellCommand(): { command: string[]; env: NodeJS.ProcessEnv; engine: EngineMode } {
+export interface ShellCommandOptions {
+  killOnExit?: boolean;
+  extraEnv?: Record<string, string>;
+}
+
+export function buildShellCommand(options: ShellCommandOptions = {}): {
+  command: string[];
+  env: NodeJS.ProcessEnv;
+  engine: EngineMode;
+} {
   if (!isVmInstalled()) {
     throw new Error('VM is not installed yet.');
   }
@@ -740,6 +749,7 @@ export function buildShellCommand(): { command: string[]; env: NodeJS.ProcessEnv
         : ['-i']
       : [];
 
+  const pathValue = '/root/.opencode/bin:/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
   const env: NodeJS.ProcessEnv = {
     TERM: 'xterm-256color',
     COLORTERM: 'truecolor',
@@ -748,14 +758,30 @@ export function buildShellCommand(): { command: string[]; env: NodeJS.ProcessEnv
     LOGNAME: 'root',
     LANG: 'C.UTF-8',
     LC_ALL: 'C.UTF-8',
-    PATH: '/root/.opencode/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+    PATH: pathValue,
     PROOT_TMP_DIR,
   };
+
+  const extraPairs: string[] = [];
+  if (options.extraEnv) {
+    for (const [key, val] of Object.entries(options.extraEnv)) {
+      if (!/^[A-Z0-9_]+$/.test(key)) continue;
+      if (/[\r\n\0]/.test(val)) continue;
+      extraPairs.push(`${key}=${val}`);
+      env[key] = val;
+    }
+  }
+
+  const hostMountCandidates = ['/app', '/home', '/tmp', '/mnt', '/opt', '/srv'].filter((dir) => fs.existsSync(dir));
 
   if (engine === 'proot' || engine === 'proot-noseccomp') {
     fs.mkdirSync(PROOT_TMP_DIR, { recursive: true });
     if (engine === 'proot-noseccomp') {
       env.PROOT_NO_SECCOMP = '1';
+    }
+    const hostBindArgs: string[] = [];
+    for (const dir of hostMountCandidates) {
+      hostBindArgs.push('-b', `${dir}:/host${dir}`);
     }
     const command = [
       PROOT_BIN,
@@ -771,7 +797,8 @@ export function buildShellCommand(): { command: string[]; env: NodeJS.ProcessEnv
       '/proc',
       '-b',
       '/etc/resolv.conf',
-      '--kill-on-exit',
+      ...hostBindArgs,
+      ...(options.killOnExit === false ? [] : ['--kill-on-exit']),
       '/usr/bin/env',
       '-i',
       'HOME=/root',
@@ -781,7 +808,8 @@ export function buildShellCommand(): { command: string[]; env: NodeJS.ProcessEnv
       'COLORTERM=truecolor',
       'LANG=C.UTF-8',
       'LC_ALL=C.UTF-8',
-      'PATH=/root/.opencode/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+      `PATH=${pathValue}`,
+      ...extraPairs,
       shellBin,
       ...shellArgs,
     ];
@@ -792,11 +820,15 @@ export function buildShellCommand(): { command: string[]; env: NodeJS.ProcessEnv
   const hasShim = ensureRootfsCompatShim();
   const innerPreload = hasShim ? `env LD_PRELOAD=${COMPAT_SHIM_VIRTUAL} ` : '';
   const chrootCmd = shellArgs.length > 0 ? `${shellBin} ${shellArgs.join(' ')}` : shellBin;
+  const hostMountCmds = hostMountCandidates.map(
+    (dir) => `mkdir -p "${FREEROOT_DIR}/host${dir}" 2>/dev/null || true; mount --rbind "${dir}" "${FREEROOT_DIR}/host${dir}" 2>/dev/null || true`,
+  );
   const setupScript = [
     `mount --rbind /proc "${FREEROOT_DIR}/proc" 2>/dev/null || true`,
     `mount --rbind /sys "${FREEROOT_DIR}/sys" 2>/dev/null || true`,
     `mount --rbind /dev "${FREEROOT_DIR}/dev" 2>/dev/null || true`,
-    `exec env -i HOME=/root USER=root LOGNAME=root TERM=xterm-256color COLORTERM=truecolor LANG=C.UTF-8 LC_ALL=C.UTF-8 PATH=/root/.opencode/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin chroot "${FREEROOT_DIR}" /bin/sh -c 'cd /root && exec ${innerPreload}${chrootCmd}'`,
+    ...hostMountCmds,
+    `exec env -i HOME=/root USER=root LOGNAME=root TERM=xterm-256color COLORTERM=truecolor LANG=C.UTF-8 LC_ALL=C.UTF-8 PATH=${pathValue} chroot "${FREEROOT_DIR}" /bin/sh -c 'cd /root && exec ${innerPreload}${chrootCmd}'`,
   ].join('; ');
 
   return {

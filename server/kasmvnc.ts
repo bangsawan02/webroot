@@ -1,0 +1,1151 @@
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import path from 'node:path';
+import type { Duplex } from 'node:stream';
+import { promisify } from 'node:util';
+import type { Request, Response } from 'express';
+import { buildShellCommand, FREEROOT_DIR, getArchPair, isVmInstalled } from './freeroot.ts';
+
+const execFileAsync = promisify(execFile);
+
+export const KASMVNC_UI_MOUNT = '/kasmvnc-ui';
+export const KASMVNC_HOST = '127.0.0.1';
+export const KASMVNC_PORT = Number.parseInt(process.env.KASMVNC_PORT || '8444', 10);
+export const KASMVNC_DISPLAY = 1;
+const MAX_LOGS = 180;
+
+export type KasmvncPhase =
+  | 'idle'
+  | 'preparing'
+  | 'installing-kasmvnc'
+  | 'installing-xfce'
+  | 'configuring'
+  | 'installing-firefox'
+  | 'starting-vnc'
+  | 'starting-tunnel'
+  | 'done'
+  | 'error';
+
+export type KasmvncServerStatus = 'stopped' | 'starting' | 'running' | 'error';
+
+export interface KasmvncLog {
+  ts: number;
+  stream: 'stdout' | 'stderr' | 'system';
+  line: string;
+}
+
+export interface KasmvncState {
+  installed: boolean;
+  installing: boolean;
+  phase: KasmvncPhase;
+  step: number;
+  totalSteps: number;
+  progress: number;
+  serverStatus: KasmvncServerStatus;
+  port: number;
+  display: number;
+  mountPath: string;
+  kasmUser: string;
+  hasProxyAuth: boolean;
+  publicUrl: string | null;
+  firefoxVersion: string | null;
+  error: string | null;
+  logs: KasmvncLog[];
+}
+
+export interface KasmvncInstallOptions {
+  kasmUser?: string;
+  kasmPass?: string;
+  routeName?: string;
+  skipTunnel?: boolean;
+}
+
+interface RuntimeState {
+  installing: boolean;
+  phase: KasmvncPhase;
+  step: number;
+  progress: number;
+  serverStatus: KasmvncServerStatus;
+  kasmUser: string;
+  kasmPass: string | null;
+  publicUrl: string | null;
+  firefoxVersion: string | null;
+  error: string | null;
+  logs: KasmvncLog[];
+  proc: ChildProcessWithoutNullStreams | null;
+  aborted: boolean;
+  opToken: number;
+}
+
+const runtime: RuntimeState = {
+  installing: false,
+  phase: 'idle',
+  step: 0,
+  progress: 0,
+  serverStatus: 'stopped',
+  kasmUser: 'kasm',
+  kasmPass: null,
+  publicUrl: null,
+  firefoxVersion: null,
+  error: null,
+  logs: [],
+  proc: null,
+  aborted: false,
+  opToken: 0,
+};
+
+const listeners = new Set<(event: string, payload: unknown) => void>();
+
+export function onKasmvncEvent(fn: (event: string, payload: unknown) => void): () => void {
+  listeners.add(fn);
+  return () => listeners.delete(fn);
+}
+
+function getPaths() {
+  const vncserverBin = path.join(FREEROOT_DIR, 'usr', 'bin', 'kasmvncserver');
+  const startxfceBin = path.join(FREEROOT_DIR, 'usr', 'bin', 'startxfce4');
+  const firefoxBin = path.join(FREEROOT_DIR, 'opt', 'firefox', 'firefox-bin');
+  const kasmYaml = path.join(FREEROOT_DIR, 'root', '.vnc', 'kasmvnc.yaml');
+  const metaFile = path.join(FREEROOT_DIR, 'root', '.vnc', '.freeroot-kasm.json');
+  const scriptBin = path.join(FREEROOT_DIR, 'usr', 'local', 'bin', 'install-kasmvnc-xfce-firefox.sh');
+  const scriptRoot = path.join(FREEROOT_DIR, 'root', 'install-kasmvnc-xfce-firefox.sh');
+  const opentunnelBin = path.join(FREEROOT_DIR, 'root', '.local', 'bin', 'opentunnel');
+  return { vncserverBin, startxfceBin, firefoxBin, kasmYaml, metaFile, scriptBin, scriptRoot, opentunnelBin };
+}
+
+function readMeta(): {
+  kasmUser?: string;
+  publicUrl?: string | null;
+  firefoxVersion?: string | null;
+  routeName?: string;
+} | null {
+  try {
+    const { metaFile } = getPaths();
+    if (!fs.existsSync(metaFile)) return null;
+    return JSON.parse(fs.readFileSync(metaFile, 'utf8')) as {
+      kasmUser?: string;
+      publicUrl?: string | null;
+      firefoxVersion?: string | null;
+      routeName?: string;
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeMeta(data: {
+  kasmUser: string;
+  publicUrl: string | null;
+  firefoxVersion: string | null;
+  routeName: string;
+}): void {
+  try {
+    const { metaFile } = getPaths();
+    fs.mkdirSync(path.dirname(metaFile), { recursive: true });
+    fs.writeFileSync(metaFile, JSON.stringify({ ...data, updatedAt: new Date().toISOString() }, null, 2), 'utf8');
+  } catch {
+    // ignore
+  }
+}
+
+export function isKasmvncInstalled(): boolean {
+  if (!isVmInstalled()) return false;
+  const { vncserverBin, startxfceBin, firefoxBin } = getPaths();
+  return fs.existsSync(vncserverBin) && fs.existsSync(startxfceBin) && fs.existsSync(firefoxBin);
+}
+
+export function getKasmvncState(): KasmvncState {
+  const installed = isKasmvncInstalled();
+  const meta = installed ? readMeta() : null;
+  const effectiveUser = meta?.kasmUser || runtime.kasmUser || 'kasm';
+  const effectivePublicUrl = runtime.publicUrl ?? meta?.publicUrl ?? null;
+  const effectiveFirefox = runtime.firefoxVersion ?? meta?.firefoxVersion ?? null;
+
+  return {
+    installed,
+    installing: runtime.installing,
+    phase: installed && runtime.phase === 'idle' ? 'done' : runtime.phase,
+    step: installed && !runtime.installing ? 8 : runtime.step,
+    totalSteps: 8,
+    progress: installed && !runtime.installing ? 100 : runtime.progress,
+    serverStatus: runtime.serverStatus,
+    port: KASMVNC_PORT,
+    display: KASMVNC_DISPLAY,
+    mountPath: `${KASMVNC_UI_MOUNT}/`,
+    kasmUser: effectiveUser,
+    hasProxyAuth: Boolean(runtime.kasmPass),
+    publicUrl: effectivePublicUrl,
+    firefoxVersion: effectiveFirefox,
+    error: runtime.error,
+    logs: runtime.logs.slice(-80),
+  };
+}
+
+function emitState(): void {
+  const snapshot = getKasmvncState();
+  for (const fn of listeners) {
+    try {
+      fn('kasmvnc:state', snapshot);
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+function stripAnsi(input: string): string {
+  return input.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '');
+}
+
+function pushLog(stream: KasmvncLog['stream'], raw: string): void {
+  const cleaned = stripAnsi(raw).replace(/\r/g, '\n');
+  for (const piece of cleaned.split('\n')) {
+    let line = piece.trim();
+    if (!line) continue;
+    if (runtime.kasmPass && line.includes(runtime.kasmPass)) {
+      line = line.split(runtime.kasmPass).join('***');
+    }
+    if (line.length > 420) line = `${line.slice(0, 420)}...`;
+    runtime.logs.push({ ts: Date.now(), stream, line });
+
+    // Track 1/8 .. 8/8 phases from script log headers
+    const stepMatch = line.match(/===\s*(\d)\/8\b/);
+    if (stepMatch) {
+      const s = Number.parseInt(stepMatch[1], 10);
+      runtime.step = s;
+      switch (s) {
+        case 1:
+          runtime.phase = 'preparing';
+          runtime.progress = 8;
+          break;
+        case 2:
+          runtime.phase = 'installing-kasmvnc';
+          runtime.progress = 20;
+          break;
+        case 3:
+          runtime.phase = 'installing-xfce';
+          runtime.progress = 42;
+          break;
+        case 4:
+          runtime.phase = 'configuring';
+          runtime.progress = 56;
+          break;
+        case 5:
+          runtime.phase = 'configuring';
+          runtime.progress = 62;
+          break;
+        case 6:
+          runtime.phase = 'installing-firefox';
+          runtime.progress = 72;
+          break;
+        case 7:
+          runtime.phase = 'starting-vnc';
+          runtime.progress = 86;
+          break;
+        case 8:
+          runtime.phase = 'starting-tunnel';
+          runtime.progress = 94;
+          break;
+        default:
+          break;
+      }
+    }
+
+    const urlMatch = line.match(/https:\/\/[a-zA-Z0-9._-]+opentunnel\.xyz[^\s]*/);
+    if (urlMatch) {
+      runtime.publicUrl = urlMatch[0];
+    }
+
+    const ffMatch = line.match(/Firefox:\s*(Mozilla Firefox[^\r\n]+)/i);
+    if (ffMatch) {
+      runtime.firefoxVersion = ffMatch[1].trim();
+    }
+  }
+  if (runtime.logs.length > MAX_LOGS) {
+    runtime.logs.splice(0, runtime.logs.length - MAX_LOGS);
+  }
+}
+
+export function buildInstallScript(): string {
+  return `#!/usr/bin/env bash
+# ============================================================================
+# install-kasmvnc-xfce-firefox.sh
+#
+# Instalasi dari nol (Ubuntu 22.04/Jammy, amd64/arm64):
+#   1. KasmVNC (vncserver web-based, port 8444)
+#   2. Desktop XFCE (ringan, --no-install-recommends)
+#   3. Firefox (build resmi Mozilla di /opt, BUKAN Snap)
+#   4. OpenTunnel (URL publik HTTPS -> 127.0.0.1:8444)
+# ============================================================================
+
+set -euo pipefail
+
+export DEBIAN_FRONTEND=noninteractive
+
+KASM_USER="\${KASM_USER:-kasm}"
+KASM_PASS="\${KASM_PASS:-}"
+OT_ROUTE="\${OPENTUNNEL_ROUTE_NAME:-kasmvnc}"
+DISPLAY_NUM=1
+KASM_PORT=${KASMVNC_PORT}
+WORKDIR="$(mktemp -d)"
+trap 'rm -rf "$WORKDIR"' EXIT
+
+if [ -z "$KASM_PASS" ]; then
+  if command -v openssl >/dev/null 2>&1; then
+    KASM_PASS="$(openssl rand -base64 12 | tr -dc 'A-Za-z0-9' | head -c 14)"
+  else
+    KASM_PASS="$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 14 || true)"
+  fi
+  GENERATED_PASS=1
+else
+  GENERATED_PASS=0
+fi
+
+SUDO=""
+if [ "$(id -u)" -ne 0 ]; then
+  if command -v sudo >/dev/null 2>&1; then SUDO="sudo"; else
+    echo "ERROR: script ini butuh root atau sudo." >&2; exit 1
+  fi
+fi
+RUN_USER="\${SUDO_USER:-$USER}"
+
+log(){ echo; echo "=== $* ==="; }
+
+# ---------------------------------------------------------------------------
+log "1/8 Persiapan sistem"
+grep -qE '^[0-9.]+[[:space:]]+localhost' /etc/hosts || \\
+  echo "127.0.0.1 localhost" | $SUDO tee -a /etc/hosts >/dev/null
+
+$SUDO apt-get update -qq
+$SUDO apt-get install -y -qq \\
+  curl wget ca-certificates ssl-cert bzip2 xz-utils libasound2 procps >/dev/null
+echo "Prasyarat terpasang."
+
+# ---------------------------------------------------------------------------
+log "2/8 Download & instal KasmVNC (release terbaru dari GitHub)"
+
+CODENAME="$(. /etc/os-release; echo "\${VERSION_CODENAME:-jammy}")"
+case "$(uname -m)" in
+  x86_64|amd64)  ARCH=amd64 ;;
+  aarch64|arm64) ARCH=arm64 ;;
+  *) echo "ERROR: arsitektur tidak didukung: $(uname -m)" >&2; exit 1 ;;
+esac
+
+if [ -n "\${KASM_DEB_URL:-}" ]; then
+  DEB_URL="$KASM_DEB_URL"
+else
+  TAG="$(curl -fsSL https://api.github.com/repos/kasmtech/KasmVNC/releases/latest 2>/dev/null \\
+        | grep -o '"tag_name": *"[^"]*"' | head -n1 | cut -d'"' -f4 || true)"
+  VER="\${TAG#v}"; [ -n "$VER" ] || VER="1.5.2"
+  DEB_URL="https://github.com/kasmtech/KasmVNC/releases/download/v\${VER}/kasmvncserver_ubuntu_\${CODENAME}_\${VER}_\${ARCH}.deb"
+fi
+echo "Mengunduh: $DEB_URL"
+wget -q -O "$WORKDIR/kasmvncserver.deb" "$DEB_URL"
+$SUDO apt-get install -y -qq "$WORKDIR/kasmvncserver.deb" >/dev/null
+dpkg -l kasmvncserver | tail -n1
+
+$SUDO usermod -a -G ssl-cert "$RUN_USER" 2>/dev/null || true
+
+# ---------------------------------------------------------------------------
+log "3/8 Instal desktop XFCE (ringan)"
+$SUDO apt-get install -y -qq --no-install-recommends \\
+  xfce4-session xfwm4 xfdesktop4 xfce4-panel xfce4-settings \\
+  xfce4-appfinder thunar xfce4-terminal dbus-x11 xdg-utils >/dev/null
+command -v startxfce4 >/dev/null && echo "XFCE terpasang: $(command -v startxfce4)"
+
+mkdir -p "$HOME/.vnc"
+if [ -x /usr/lib/kasmvncserver/select-de.sh ]; then
+  /usr/lib/kasmvncserver/select-de.sh -s XFCE -y || true
+fi
+if [ ! -x "$HOME/.vnc/xstartup" ]; then
+  printf '#!/bin/sh\\nset -x\\nexec xfce4-session\\n' > "$HOME/.vnc/xstartup"
+  chmod +x "$HOME/.vnc/xstartup"
+  touch "$HOME/.vnc/.de-was-selected"
+fi
+echo "xstartup:"; cat "$HOME/.vnc/xstartup"
+
+# ---------------------------------------------------------------------------
+log "4/8 Buat user KasmVNC: $KASM_USER"
+touch "$HOME/.kasmpasswd"; chmod 600 "$HOME/.kasmpasswd"
+if grep -q "^\${KASM_USER}:" "$HOME/.kasmpasswd"; then
+  kasmvncpasswd -d -u "$KASM_USER" -o "$HOME/.kasmpasswd" >/dev/null 2>&1 || true
+fi
+printf '%s\\n%s\\n' "$KASM_PASS" "$KASM_PASS" | kasmvncpasswd -u "$KASM_USER" -w -o "$HOME/.kasmpasswd"
+echo "User '$KASM_USER' dikonfigurasi (write+owner)."
+
+# ---------------------------------------------------------------------------
+log "5/8 Konfigurasi KasmVNC (~/.vnc/kasmvnc.yaml)"
+PUBIP="\${PUBLIC_IP:-}"
+if [ -z "$PUBIP" ]; then
+  PUBIP="$(curl -fsSL --max-time 6 https://api.ipify.org 2>/dev/null \\
+        || curl -fsSL --max-time 6 https://ifconfig.me 2>/dev/null || echo 127.0.0.1)"
+fi
+[[ "$PUBIP" =~ ^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$ ]] || PUBIP="127.0.0.1"
+echo "public_ip (UDP): $PUBIP"
+
+cat > "$HOME/.vnc/kasmvnc.yaml" <<YAML
+logging:
+  log_writer_name: all
+  log_dest: logfile
+  level: 30
+
+network:
+  protocol: http
+  interface: 0.0.0.0
+  websocket_port: \${KASM_PORT}
+  ssl:
+    require_ssl: false
+  udp:
+    public_ip: \${PUBIP}
+YAML
+
+# ---------------------------------------------------------------------------
+log "6/8 Instal Firefox (build resmi Mozilla, bukan Snap)"
+if [ -x /opt/firefox/firefox-bin ]; then
+  echo "Firefox sudah ada di /opt/firefox: $(/opt/firefox/firefox-bin --version 2>/dev/null | head -n1 || true)"
+else
+  case "$(uname -m)" in
+    x86_64|amd64) FF_OS="linux64" ;;
+    aarch64|arm64) FF_OS="linux64-aarch64" ;;
+    *) FF_OS="linux64" ;;
+  esac
+  wget -q "https://download.mozilla.org/?product=firefox-latest-ssl&os=\${FF_OS}&lang=en-US" \\
+    -O "$WORKDIR/firefox.tar"
+  MAGIC="$(head -c 6 "$WORKDIR/firefox.tar" | od -An -tx1 | tr -d ' \\n')"
+  case "$MAGIC" in
+    fd377a585a00) $SUDO tar -xJf "$WORKDIR/firefox.tar" -C /opt ;;
+    425a68*)      $SUDO tar -xjf "$WORKDIR/firefox.tar" -C /opt ;;
+    *)            $SUDO tar -xf  "$WORKDIR/firefox.tar" -C /opt ;;
+  esac
+fi
+
+$SUDO rm -f /usr/local/bin/firefox
+printf '#!/bin/sh\\nexport MOZ_DISABLE_USERNS_SANDBOX=1\\nexec /opt/firefox/firefox "$@"\\n' \\
+  | $SUDO tee /usr/local/bin/firefox >/dev/null
+$SUDO chmod +x /usr/local/bin/firefox
+
+cat > "$WORKDIR/firefox.desktop" <<'DESKTOP'
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Firefox Web Browser
+GenericName=Web Browser
+Comment=Browse the web
+Exec=firefox %u
+Icon=/opt/firefox/browser/chrome/icons/default/default128.png
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
+StartupNotify=true
+DESKTOP
+$SUDO install -m 644 "$WORKDIR/firefox.desktop" /usr/share/applications/firefox.desktop
+echo "Firefox: $(timeout 10 firefox --version 2>/dev/null || /opt/firefox/firefox-bin --version 2>/dev/null || echo terpasang)"
+
+# ---------------------------------------------------------------------------
+log "7/8 Jalankan KasmVNC di display :\${DISPLAY_NUM}"
+vncserver -kill ":\${DISPLAY_NUM}" >/dev/null 2>&1 || true
+for _ in $(seq 1 10); do
+  pgrep -f "[X]vnc :\${DISPLAY_NUM}" >/dev/null || break
+  sleep 1
+done
+if pgrep -f "[X]vnc :\${DISPLAY_NUM}" >/dev/null; then
+  for pid in $(pgrep -f "[X]vnc :\${DISPLAY_NUM}"); do kill "$pid" 2>/dev/null || true; done
+  sleep 2
+fi
+rm -f "/tmp/.X\${DISPLAY_NUM}-lock" "/tmp/.X11-unix/X\${DISPLAY_NUM}"
+vncserver ":\${DISPLAY_NUM}"
+sleep 2
+vncserver -list || true
+
+HTTP_CODE="000"
+for _ in $(seq 1 12); do
+  HTTP_CODE="$(curl -s -u "\${KASM_USER}:\${KASM_PASS}" -o /dev/null -w '%{http_code}' \\
+    --max-time 5 "http://127.0.0.1:\${KASM_PORT}/" 2>/dev/null || true)"
+  [ -n "$HTTP_CODE" ] || HTTP_CODE="000"
+  [ "$HTTP_CODE" = "200" ] && break
+  sleep 1
+done
+echo "Cek lokal http://127.0.0.1:\${KASM_PORT}/ -> HTTP $HTTP_CODE"
+
+# ---------------------------------------------------------------------------
+log "8/8 Tunnel publik OpenTunnel -> 127.0.0.1:\${KASM_PORT}"
+PUBLIC_URL=""
+if [ "\${SKIP_TUNNEL:-}" = "1" ]; then
+  echo "SKIP_TUNNEL=1, tunnel dilewati."
+else
+  if ! command -v opentunnel >/dev/null 2>&1; then
+    curl -fsSL https://opentunnel.xyz/install | sh
+  fi
+  export PATH="$HOME/.local/bin:$PATH"
+  OT_OUTPUT="$(opentunnel route add "$KASM_PORT" --name "$OT_ROUTE" 2>&1 || true)"
+  echo "$OT_OUTPUT"
+  PUBLIC_URL="$(printf '%s' "$OT_OUTPUT" | grep -oE 'https://[^[:space:]]+opentunnel\\.xyz' | head -n1 || true)"
+  opentunnel status || true
+fi
+
+# ---------------------------------------------------------------------------
+log "SELESAI"
+echo "URL publik      : \${PUBLIC_URL:-((tunnel dilewati, akses lokal: http://127.0.0.1:\${KASM_PORT}))}"
+echo "URL lokal       : http://127.0.0.1:\${KASM_PORT} (display :\${DISPLAY_NUM})"
+echo "Login KasmVNC   : user=$KASM_USER"
+if [ "$GENERATED_PASS" = "1" ]; then
+  echo "Password acak   : $KASM_PASS"
+fi
+echo "Desktop         : XFCE (menu aplikasi -> Firefox Web Browser)"
+`;
+}
+
+export function writeInstallScriptToVm(): string {
+  if (!isVmInstalled()) {
+    throw new Error('VM Ubuntu 22.04 belum terpasang.');
+  }
+  const { scriptBin, scriptRoot } = getPaths();
+  const content = buildInstallScript();
+  fs.mkdirSync(path.dirname(scriptBin), { recursive: true });
+  fs.mkdirSync(path.dirname(scriptRoot), { recursive: true });
+  fs.writeFileSync(scriptBin, content, 'utf8');
+  fs.chmodSync(scriptBin, 0o755);
+  fs.writeFileSync(scriptRoot, content, 'utf8');
+  fs.chmodSync(scriptRoot, 0o755);
+  return '/usr/local/bin/install-kasmvnc-xfce-firefox.sh';
+}
+
+function getAuthHeader(): string | null {
+  if (!runtime.kasmPass) return null;
+  const user = runtime.kasmUser || 'kasm';
+  return `Basic ${Buffer.from(`${user}:${runtime.kasmPass}`, 'utf8').toString('base64')}`;
+}
+
+export function probeKasmvncPort(): Promise<{ reachable: boolean; statusCode: number }> {
+  return new Promise((resolve) => {
+    const headers: Record<string, string> = {};
+    const auth = getAuthHeader();
+    if (auth) headers.Authorization = auth;
+
+    const req = http.request(
+      {
+        hostname: KASMVNC_HOST,
+        port: KASMVNC_PORT,
+        path: '/',
+        method: 'GET',
+        headers,
+        timeout: 1200,
+      },
+      (res) => {
+        res.resume();
+        const code = res.statusCode || 0;
+        resolve({ reachable: code === 200 || code === 401 || code === 302, statusCode: code });
+      },
+    );
+    req.on('error', () => resolve({ reachable: false, statusCode: 0 }));
+    req.on('timeout', () => {
+      req.destroy();
+      resolve({ reachable: false, statusCode: 0 });
+    });
+    req.end();
+  });
+}
+
+export async function refreshKasmvncRuntimeStatus(): Promise<KasmvncState> {
+  if (runtime.installing) {
+    return getKasmvncState();
+  }
+  if (!isKasmvncInstalled()) {
+    runtime.serverStatus = 'stopped';
+    return getKasmvncState();
+  }
+  const probe = await probeKasmvncPort();
+  if (probe.reachable) {
+    runtime.serverStatus = 'running';
+  } else if (runtime.serverStatus === 'running') {
+    runtime.serverStatus = 'stopped';
+  }
+  return getKasmvncState();
+}
+
+function sanitizeSafeIdentifier(raw: string | undefined, fallback: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return fallback;
+  if (!/^[a-zA-Z0-9_-]{1,32}$/.test(trimmed)) {
+    throw new Error('Username dan nama route hanya boleh huruf, angka, "_" atau "-" (1-32 karakter).');
+  }
+  return trimmed;
+}
+
+function sanitizePassword(raw: string | undefined): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) {
+    return crypto.randomBytes(12).toString('base64url');
+  }
+  if (trimmed.length < 6 || trimmed.length > 64) {
+    throw new Error('Password KasmVNC harus 6 sampai 64 karakter.');
+  }
+  if (!/^[A-Za-z0-9_.,!@#$%^&*+=:-]+$/.test(trimmed)) {
+    throw new Error('Password mengandung karakter yang tidak didukung.');
+  }
+  return trimmed;
+}
+
+function runVmCommand(
+  cmdString: string,
+  extraEnv?: Record<string, string>,
+  killOnExit = true,
+  onChunk?: (stream: 'stdout' | 'stderr', text: string) => void,
+): { proc: ChildProcessWithoutNullStreams; promise: Promise<number> } {
+  const { command, env } = buildShellCommand({ killOnExit, extraEnv });
+  const proc = spawn(command[0], command.slice(1), {
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  const promise = new Promise<number>((resolve, reject) => {
+    proc.stdout.on('data', (d: Buffer) => {
+      onChunk?.('stdout', d.toString('utf8'));
+    });
+    proc.stderr.on('data', (d: Buffer) => {
+      onChunk?.('stderr', d.toString('utf8'));
+    });
+    proc.on('error', (err) => reject(err));
+    proc.on('close', (code) => resolve(code ?? 0));
+  });
+
+  proc.stdin.write(`${cmdString}\nexit\n`);
+  return { proc, promise };
+}
+
+export async function startKasmvncInstall(opts: KasmvncInstallOptions = {}): Promise<KasmvncState> {
+  if (!isVmInstalled()) {
+    throw new Error('VM Ubuntu 22.04 belum terpasang. Pasang VM terlebih dahulu.');
+  }
+  if (runtime.installing) {
+    throw new Error('Instalasi KasmVNC Desktop sedang berjalan.');
+  }
+  getArchPair();
+
+  const kasmUser = sanitizeSafeIdentifier(opts.kasmUser, 'kasm');
+  const routeName = sanitizeSafeIdentifier(opts.routeName, 'kasmvnc');
+  const kasmPass = sanitizePassword(opts.kasmPass);
+  const skipTunnel = Boolean(opts.skipTunnel);
+
+  const token = ++runtime.opToken;
+  runtime.installing = true;
+  runtime.aborted = false;
+  runtime.phase = 'preparing';
+  runtime.step = 1;
+  runtime.progress = 4;
+  runtime.serverStatus = 'starting';
+  runtime.kasmUser = kasmUser;
+  runtime.kasmPass = kasmPass;
+  runtime.publicUrl = null;
+  runtime.error = null;
+  runtime.logs = [];
+  pushLog('system', `Memulai instalasi KasmVNC + XFCE + Firefox (user=${kasmUser}, port=${KASMVNC_PORT})...`);
+  emitState();
+
+  writeInstallScriptToVm();
+
+  // Pass password cleanly via a 0600 temp file inside VM rootfs that is immediately sourced and deleted.
+  const envVirtualPath = '/tmp/.freeroot-kasm-env';
+  const envHostPath = path.join(FREEROOT_DIR, 'tmp', '.freeroot-kasm-env');
+  fs.mkdirSync(path.dirname(envHostPath), { recursive: true });
+  fs.writeFileSync(
+    envHostPath,
+    [
+      `export KASM_USER='${kasmUser}'`,
+      `export KASM_PASS='${kasmPass}'`,
+      `export OPENTUNNEL_ROUTE_NAME='${routeName}'`,
+      `export SKIP_TUNNEL='${skipTunnel ? '1' : '0'}'`,
+    ].join('\n') + '\n',
+    { mode: 0o600, encoding: 'utf8' },
+  );
+
+  void (async () => {
+    try {
+      const cmd = `. ${envVirtualPath} && rm -f ${envVirtualPath} && bash /usr/local/bin/install-kasmvnc-xfce-firefox.sh`;
+      const { proc, promise } = runVmCommand(cmd, undefined, false, (stream, text) => {
+        if (runtime.opToken !== token) return;
+        pushLog(stream, text);
+        emitState();
+      });
+      runtime.proc = proc;
+      const exitCode = await promise;
+      if (runtime.opToken !== token) return;
+
+      runtime.proc = null;
+      if (runtime.aborted) {
+        runtime.installing = false;
+        runtime.phase = 'error';
+        runtime.serverStatus = 'stopped';
+        runtime.error = 'Instalasi KasmVNC dibatalkan.';
+        emitState();
+        return;
+      }
+
+      if (exitCode !== 0 || !isKasmvncInstalled()) {
+        runtime.installing = false;
+        runtime.phase = 'error';
+        runtime.serverStatus = 'error';
+        runtime.error = `Instalasi selesai dengan kode keluar ${exitCode}.`;
+        emitState();
+        return;
+      }
+
+      const probe = await probeKasmvncPort();
+      runtime.installing = false;
+      runtime.phase = 'done';
+      runtime.step = 8;
+      runtime.progress = 100;
+      runtime.serverStatus = probe.reachable ? 'running' : 'stopped';
+      runtime.error = null;
+      writeMeta({
+        kasmUser,
+        publicUrl: runtime.publicUrl,
+        firefoxVersion: runtime.firefoxVersion,
+        routeName,
+      });
+      pushLog('system', `KasmVNC Desktop siap (${probe.reachable ? `HTTP ${probe.statusCode}` : 'terpasang'}).`);
+      emitState();
+    } catch (err) {
+      if (runtime.opToken !== token) return;
+      runtime.proc = null;
+      runtime.installing = false;
+      runtime.phase = 'error';
+      runtime.serverStatus = 'error';
+      runtime.error = err instanceof Error ? err.message : String(err);
+      pushLog('system', runtime.error);
+      emitState();
+    } finally {
+      try {
+        fs.rmSync(envHostPath, { force: true });
+      } catch {
+        // ignore
+      }
+    }
+  })();
+
+  return getKasmvncState();
+}
+
+export function cancelKasmvncInstall(): boolean {
+  if (!runtime.installing || !runtime.proc) return false;
+  runtime.aborted = true;
+  try {
+    runtime.proc.stdin.write('\x03\nexit\n');
+  } catch {
+    // ignore
+  }
+  try {
+    runtime.proc.kill('SIGTERM');
+  } catch {
+    // ignore
+  }
+  return true;
+}
+
+export async function startKasmvncServer(opts: KasmvncInstallOptions = {}): Promise<KasmvncState> {
+  if (!isKasmvncInstalled()) {
+    throw new Error('KasmVNC + XFCE + Firefox belum terpasang.');
+  }
+  if (runtime.installing) {
+    throw new Error('Tunggu instalasi KasmVNC selesai terlebih dahulu.');
+  }
+
+  const meta = readMeta();
+  const kasmUser = opts.kasmUser ? sanitizeSafeIdentifier(opts.kasmUser, 'kasm') : meta?.kasmUser || runtime.kasmUser || 'kasm';
+  const routeName = opts.routeName ? sanitizeSafeIdentifier(opts.routeName, 'kasmvnc') : meta?.routeName || 'kasmvnc';
+  if (opts.kasmPass && opts.kasmPass.trim()) {
+    runtime.kasmPass = sanitizePassword(opts.kasmPass);
+  }
+  runtime.kasmUser = kasmUser;
+
+  const already = await probeKasmvncPort();
+  if (already.reachable) {
+    runtime.serverStatus = 'running';
+    emitState();
+    return getKasmvncState();
+  }
+
+  runtime.serverStatus = 'starting';
+  runtime.error = null;
+  pushLog('system', `Menjalankan vncserver :${KASMVNC_DISPLAY} (port ${KASMVNC_PORT})...`);
+  emitState();
+
+  const { opentunnelBin } = getPaths();
+  const hasTunnel = !opts.skipTunnel && fs.existsSync(opentunnelBin);
+  const startParts = [
+    `vncserver -kill :${KASMVNC_DISPLAY} >/dev/null 2>&1 || true`,
+    `rm -f /tmp/.X${KASMVNC_DISPLAY}-lock /tmp/.X11-unix/X${KASMVNC_DISPLAY}`,
+    `vncserver :${KASMVNC_DISPLAY}`,
+    hasTunnel
+      ? `export PATH="/root/.local/bin:$PATH" && (pgrep -f "[o]pentunnel.*serve" >/dev/null 2>&1 || /root/.local/bin/opentunnel route add ${KASMVNC_PORT} --name ${routeName} || /root/.local/bin/opentunnel up || true)`
+      : 'true',
+  ];
+
+  const { promise } = runVmCommand(startParts.join(' && '), undefined, false, (stream, text) => {
+    pushLog(stream, text);
+    emitState();
+  });
+  await promise;
+
+  for (let i = 0; i < 16; i++) {
+    const probe = await probeKasmvncPort();
+    if (probe.reachable) {
+      runtime.serverStatus = 'running';
+      runtime.error = null;
+      writeMeta({
+        kasmUser,
+        publicUrl: runtime.publicUrl ?? meta?.publicUrl ?? null,
+        firefoxVersion: runtime.firefoxVersion ?? meta?.firefoxVersion ?? null,
+        routeName,
+      });
+      pushLog('system', `KasmVNC aktif di 127.0.0.1:${KASMVNC_PORT}.`);
+      emitState();
+      return getKasmvncState();
+    }
+    await new Promise((r) => setTimeout(r, 350));
+  }
+
+  runtime.serverStatus = 'error';
+  runtime.error = 'KasmVNC tidak merespons di port 8444. Cek ~/.vnc/*.log di shell.';
+  pushLog('system', runtime.error);
+  emitState();
+  return getKasmvncState();
+}
+
+export async function stopKasmvncServer(): Promise<KasmvncState> {
+  if (!isVmInstalled()) {
+    runtime.serverStatus = 'stopped';
+    emitState();
+    return getKasmvncState();
+  }
+
+  try {
+    const { promise } = runVmCommand(
+      `vncserver -kill :${KASMVNC_DISPLAY} >/dev/null 2>&1 || true; opentunnel down >/dev/null 2>&1 || true`,
+      undefined,
+      true,
+    );
+    await promise;
+  } catch {
+    // ignore
+  }
+
+  try {
+    await execFileAsync('pkill', ['-f', `[X]vnc :${KASMVNC_DISPLAY}`], { timeout: 2000 });
+  } catch {
+    // ignore
+  }
+
+  runtime.serverStatus = 'stopped';
+  runtime.error = null;
+  pushLog('system', 'KasmVNC dihentikan.');
+  emitState();
+  return getKasmvncState();
+}
+
+export async function setKasmvncProxyAuth(user: string, pass: string): Promise<KasmvncState> {
+  const cleanUser = sanitizeSafeIdentifier(user, 'kasm');
+  const cleanPass = sanitizePassword(pass);
+  const prevUser = runtime.kasmUser;
+  const prevPass = runtime.kasmPass;
+  runtime.kasmUser = cleanUser;
+  runtime.kasmPass = cleanPass;
+
+  const probe = await probeKasmvncPort();
+  if (probe.reachable && probe.statusCode === 401) {
+    runtime.kasmUser = prevUser;
+    runtime.kasmPass = prevPass;
+    throw new Error('Username atau password KasmVNC salah.');
+  }
+
+  emitState();
+  return getKasmvncState();
+}
+
+export async function resetKasmvncPassword(
+  user?: string,
+  pass?: string,
+): Promise<{ kasmvnc: KasmvncState; kasmPass: string }> {
+  if (!isKasmvncInstalled()) {
+    throw new Error('KasmVNC + XFCE + Firefox belum terpasang.');
+  }
+  if (runtime.installing) {
+    throw new Error('Tunggu instalasi KasmVNC selesai terlebih dahulu.');
+  }
+
+  const meta = readMeta();
+  const cleanUser = user
+    ? sanitizeSafeIdentifier(user, 'kasm')
+    : meta?.kasmUser || runtime.kasmUser || 'kasm';
+  const cleanPass = sanitizePassword(pass);
+
+  const pwVirtualPath = '/tmp/.freeroot-kasm-pw';
+  const pwHostPath = path.join(FREEROOT_DIR, 'tmp', '.freeroot-kasm-pw');
+  fs.mkdirSync(path.dirname(pwHostPath), { recursive: true });
+  fs.writeFileSync(pwHostPath, `${cleanPass}\n${cleanPass}\n`, { mode: 0o600, encoding: 'utf8' });
+
+  try {
+    const cmd = [
+      'touch /root/.kasmpasswd && chmod 600 /root/.kasmpasswd',
+      `kasmvncpasswd -d -u '${cleanUser}' -o /root/.kasmpasswd >/dev/null 2>&1 || true`,
+      `kasmvncpasswd -u '${cleanUser}' -w -o /root/.kasmpasswd < ${pwVirtualPath}`,
+      `rm -f ${pwVirtualPath}`,
+    ].join(' && ');
+    const { promise } = runVmCommand(cmd, undefined, true);
+    const code = await promise;
+    if (code !== 0) {
+      throw new Error(`Gagal memperbarui password KasmVNC (kode ${code}).`);
+    }
+  } finally {
+    try {
+      fs.rmSync(pwHostPath, { force: true });
+    } catch {
+      // ignore
+    }
+  }
+
+  runtime.kasmUser = cleanUser;
+  runtime.kasmPass = cleanPass;
+  writeMeta({
+    kasmUser: cleanUser,
+    publicUrl: runtime.publicUrl ?? meta?.publicUrl ?? null,
+    firefoxVersion: runtime.firefoxVersion ?? meta?.firefoxVersion ?? null,
+    routeName: meta?.routeName || 'kasmvnc',
+  });
+  pushLog('system', `Password KasmVNC untuk user '${cleanUser}' diperbarui.`);
+  const kasmvnc = await refreshKasmvncRuntimeStatus();
+  emitState();
+  return { kasmvnc, kasmPass: cleanPass };
+}
+
+export async function removeKasmvnc(): Promise<KasmvncState> {
+  await stopKasmvncServer();
+  const { scriptBin, scriptRoot } = getPaths();
+  try {
+    if (isVmInstalled()) {
+      const { promise } = runVmCommand(
+        'apt-get purge -y -qq kasmvncserver >/dev/null 2>&1 || true; rm -rf /opt/firefox /usr/local/bin/firefox /usr/share/applications/firefox.desktop /root/.vnc /root/.kasmpasswd /root/.local/bin/opentunnel',
+        undefined,
+        true,
+      );
+      await promise;
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    fs.rmSync(scriptBin, { force: true });
+    fs.rmSync(scriptRoot, { force: true });
+  } catch {
+    // ignore
+  }
+  runtime.phase = 'idle';
+  runtime.step = 0;
+  runtime.progress = 0;
+  runtime.serverStatus = 'stopped';
+  runtime.kasmPass = null;
+  runtime.publicUrl = null;
+  runtime.firefoxVersion = null;
+  runtime.error = null;
+  emitState();
+  return getKasmvncState();
+}
+
+const HOP_BY_HOP_REQUEST = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+  'host',
+  'origin',
+  'referer',
+  'cookie',
+]);
+
+const HOP_BY_HOP_RESPONSE = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+  'x-frame-options',
+  'cross-origin-embedder-policy',
+  'cross-origin-opener-policy',
+]);
+
+function normalizeUpstreamPath(rawUrl: string): string {
+  if (!rawUrl || !rawUrl.startsWith('/')) return '/';
+  return rawUrl;
+}
+
+export function proxyKasmvncHttp(req: Request, res: Response, isSameOriginFn: (req: http.IncomingMessage) => boolean): void {
+  const method = (req.method || 'GET').toUpperCase();
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && !isSameOriginFn(req)) {
+    res.status(403).json({ error: 'Origin mismatch.' });
+    return;
+  }
+
+  if (runtime.serverStatus !== 'running') {
+    if (req.headers.accept?.includes('text/html')) {
+      res.status(503).type('html').send(
+        '<!doctype html><html lang="id"><meta charset="utf-8"><body style="background:#090C10;color:#cbd5e1;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center;max-width:420px;padding:24px"><h2 style="margin:0 0 8px;font-size:16px;color:#f8fafc">KasmVNC Desktop belum berjalan</h2><p style="margin:0;font-size:13px;color:#94a3b8">Klik Jalankan Desktop di toolbar tab Desktop atau sidebar VM.</p></div></body></html>',
+      );
+    } else {
+      res.status(503).json({ error: 'KasmVNC server is not running.' });
+    }
+    return;
+  }
+
+  const upstreamPath = normalizeUpstreamPath(req.url);
+  const isUiBundle = /^\/assets\/ui-[^?]+\.js(?:\?|$)/.test(upstreamPath);
+  const headers: Record<string, string | string[]> = {};
+  for (const [key, val] of Object.entries(req.headers)) {
+    if (val === undefined) continue;
+    const lower = key.toLowerCase();
+    if (HOP_BY_HOP_REQUEST.has(lower)) continue;
+    if (lower === 'authorization' && runtime.kasmPass) continue;
+    if (isUiBundle && (lower === 'accept-encoding' || lower === 'if-none-match' || lower === 'if-modified-since')) continue;
+    headers[lower] = val;
+  }
+  headers.host = `${KASMVNC_HOST}:${KASMVNC_PORT}`;
+  const serverAuth = getAuthHeader();
+  if (serverAuth) {
+    headers.authorization = serverAuth;
+  }
+
+  const proxyReq = http.request(
+    {
+      hostname: KASMVNC_HOST,
+      port: KASMVNC_PORT,
+      path: upstreamPath,
+      method,
+      headers,
+    },
+    (proxyRes) => {
+      const statusCode = proxyRes.statusCode || 502;
+      for (const [key, val] of Object.entries(proxyRes.headers)) {
+        if (val === undefined) continue;
+        const lower = key.toLowerCase();
+        if (HOP_BY_HOP_RESPONSE.has(lower)) continue;
+        if (lower === 'www-authenticate' && serverAuth) continue;
+        if (isUiBundle && (lower === 'content-length' || lower === 'etag')) continue;
+        if (lower === 'location' && typeof val === 'string' && val.startsWith('/')) {
+          res.setHeader(key, `${KASMVNC_UI_MOUNT}${val}`);
+          continue;
+        }
+        res.setHeader(key, val);
+      }
+      if (isUiBundle && statusCode === 200) {
+        const chunks: Buffer[] = [];
+        proxyRes.on('data', (c: Buffer) => chunks.push(c));
+        proxyRes.on('end', () => {
+          const mountNoSlash = KASMVNC_UI_MOUNT.replace(/^\/+/, '');
+          const rewritten = Buffer.concat(chunks)
+            .toString('utf8')
+            .replace(/initSetting\("path","websockify"\)/g, `initSetting("path","${mountNoSlash}/websockify")`);
+          const buf = Buffer.from(rewritten, 'utf8');
+          res.setHeader('Content-Length', String(buf.length));
+          res.status(statusCode).send(buf);
+        });
+        return;
+      }
+      res.status(statusCode);
+      proxyRes.pipe(res);
+    },
+  );
+
+  proxyReq.on('error', (err) => {
+    if (!res.headersSent) {
+      res.status(502).json({ error: `KasmVNC proxy error: ${err.message}` });
+    } else {
+      res.end();
+    }
+  });
+
+  req.on('close', () => {
+    if (!req.complete) {
+      proxyReq.destroy();
+    }
+  });
+
+  if (['GET', 'HEAD'].includes(method)) {
+    proxyReq.end();
+  } else {
+    req.pipe(proxyReq);
+  }
+}
+
+export function proxyKasmvncUpgrade(
+  req: http.IncomingMessage,
+  clientSocket: Duplex,
+  head: Buffer,
+  isSameOriginFn: (req: http.IncomingMessage) => boolean,
+): void {
+  if (!isSameOriginFn(req)) {
+    clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+    clientSocket.destroy();
+    return;
+  }
+
+  if (runtime.serverStatus !== 'running') {
+    clientSocket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+    clientSocket.destroy();
+    return;
+  }
+
+  const rawUrl = req.url || `${KASMVNC_UI_MOUNT}/`;
+  const upstreamPath = rawUrl.startsWith(KASMVNC_UI_MOUNT)
+    ? rawUrl.slice(KASMVNC_UI_MOUNT.length) || '/'
+    : rawUrl;
+  const safeUpstreamPath = upstreamPath.startsWith('/') ? upstreamPath : `/${upstreamPath}`;
+  const serverAuth = getAuthHeader();
+
+  const upstreamSocket = net.connect(KASMVNC_PORT, KASMVNC_HOST, () => {
+    const lines: string[] = [`${req.method || 'GET'} ${safeUpstreamPath} HTTP/1.1`];
+    const skip = new Set(['host', 'origin', 'sec-websocket-origin', 'cookie', 'referer']);
+    if (serverAuth) skip.add('authorization');
+
+    for (const [key, val] of Object.entries(req.headers)) {
+      if (val === undefined) continue;
+      if (skip.has(key.toLowerCase())) continue;
+      if (Array.isArray(val)) {
+        for (const v of val) lines.push(`${key}: ${v}`);
+      } else {
+        lines.push(`${key}: ${val}`);
+      }
+    }
+    lines.push(`Host: ${KASMVNC_HOST}:${KASMVNC_PORT}`);
+    lines.push(`Origin: http://${KASMVNC_HOST}:${KASMVNC_PORT}`);
+    if (serverAuth) {
+      lines.push(`Authorization: ${serverAuth}`);
+    }
+    lines.push('', '');
+
+    upstreamSocket.write(lines.join('\r\n'));
+    if (head && head.length > 0) upstreamSocket.write(head);
+    upstreamSocket.pipe(clientSocket);
+    clientSocket.pipe(upstreamSocket);
+  });
+
+  upstreamSocket.on('error', () => {
+    try {
+      clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+      clientSocket.destroy();
+    } catch {
+      // ignore
+    }
+  });
+
+  clientSocket.on('error', () => {
+    upstreamSocket.destroy();
+  });
+}

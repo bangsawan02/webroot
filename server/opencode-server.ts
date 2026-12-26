@@ -1,10 +1,12 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import path from 'node:path';
 import type { Duplex } from 'node:stream';
 import type { Request, Response } from 'express';
-import { buildShellCommand, isVmInstalled } from './freeroot.ts';
+import { buildShellCommand, FREEROOT_DIR, isVmInstalled } from './freeroot.ts';
 import { getOpencodeStatus } from './opencode.ts';
 
 export const OPENCODE_UI_MOUNT = '/opencode-ui';
@@ -15,6 +17,7 @@ const HEALTH_POLL_INTERVAL_MS = 350;
 const STARTUP_TIMEOUT_MS = 25_000;
 
 export type OpencodeServerStatus = 'stopped' | 'starting' | 'running' | 'error';
+export type OpencodeServeScope = 'host' | 'vm';
 
 export interface OpencodeServerLog {
   ts: number;
@@ -24,6 +27,7 @@ export interface OpencodeServerLog {
 
 export interface OpencodeServerState {
   status: OpencodeServerStatus;
+  scope: OpencodeServeScope;
   port: number;
   mountPath: string;
   version: string | null;
@@ -34,6 +38,7 @@ export interface OpencodeServerState {
 
 interface RuntimeState {
   status: OpencodeServerStatus;
+  scope: OpencodeServeScope;
   proc: ChildProcessWithoutNullStreams | null;
   password: string | null;
   version: string | null;
@@ -46,6 +51,7 @@ interface RuntimeState {
 
 const runtime: RuntimeState = {
   status: 'stopped',
+  scope: 'host',
   proc: null,
   password: null,
   version: null,
@@ -66,6 +72,7 @@ export function onOpencodeServerEvent(fn: (event: string, payload: unknown) => v
 export function getOpencodeServerState(): OpencodeServerState {
   return {
     status: runtime.status,
+    scope: runtime.scope,
     port: OPENCODE_SERVE_PORT,
     mountPath: `${OPENCODE_UI_MOUNT}/`,
     version: runtime.version,
@@ -211,7 +218,25 @@ export async function stopOpencodeServer(): Promise<OpencodeServerState> {
   return getOpencodeServerState();
 }
 
-export async function startOpencodeServer(): Promise<OpencodeServerState> {
+function resolveHostOpencodeBin(): string {
+  const candidates = [
+    path.join(FREEROOT_DIR, 'root', '.opencode', 'bin', 'opencode'),
+    path.join(FREEROOT_DIR, 'usr', 'local', 'bin', 'opencode'),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      try {
+        fs.chmodSync(candidate, 0o755);
+      } catch {
+        // ignore
+      }
+      return candidate;
+    }
+  }
+  throw new Error('Binary OpenCode tidak ditemukan.');
+}
+
+export async function startOpencodeServer(requestedScope?: OpencodeServeScope): Promise<OpencodeServerState> {
   if (!isVmInstalled()) {
     throw new Error('VM Ubuntu 22.04 belum terpasang.');
   }
@@ -219,15 +244,17 @@ export async function startOpencodeServer(): Promise<OpencodeServerState> {
   if (!ocStatus.installed) {
     throw new Error('OpenCode CLI belum terpasang di VM. Pasang terlebih dahulu.');
   }
-  if (runtime.status === 'running' && runtime.proc) {
-    return getOpencodeServerState();
-  }
-  if (runtime.status === 'starting' && runtime.proc) {
-    return getOpencodeServerState();
+  const scope: OpencodeServeScope = requestedScope === 'vm' || requestedScope === 'host' ? requestedScope : runtime.scope;
+  if ((runtime.status === 'running' || runtime.status === 'starting') && runtime.proc) {
+    if (runtime.scope === scope) {
+      return getOpencodeServerState();
+    }
+    await stopOpencodeServer();
   }
 
   const token = ++runtime.startToken;
   const password = crypto.randomBytes(24).toString('base64url');
+  runtime.scope = scope;
   runtime.password = password;
   runtime.status = 'starting';
   runtime.version = ocStatus.version;
@@ -235,14 +262,52 @@ export async function startOpencodeServer(): Promise<OpencodeServerState> {
   runtime.error = null;
   runtime.logs = [];
   runtime.stopping = false;
-  pushLog('system', `Menjalankan opencode serve di ${OPENCODE_SERVE_HOST}:${OPENCODE_SERVE_PORT}...`);
+  pushLog(
+    'system',
+    `Menjalankan opencode serve (${scope === 'host' ? 'Host / luar PRoot' : 'VM / PRoot'}) di ${OPENCODE_SERVE_HOST}:${OPENCODE_SERVE_PORT}...`,
+  );
   emitState();
 
-  const { command, env } = buildShellCommand();
-  const proc = spawn(command[0], command.slice(1), {
-    env,
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
+  let proc: ChildProcessWithoutNullStreams;
+  if (scope === 'host') {
+    const hostBin = resolveHostOpencodeBin();
+    const vmRootHome = path.join(FREEROOT_DIR, 'root');
+    const xdgData = path.join(vmRootHome, '.local', 'share');
+    const xdgConfig = path.join(vmRootHome, '.config');
+    const xdgState = path.join(vmRootHome, '.local', 'state');
+    const xdgCache = path.join(vmRootHome, '.cache');
+    for (const dir of [xdgData, xdgConfig, xdgState, xdgCache]) {
+      try {
+        fs.mkdirSync(dir, { recursive: true });
+      } catch {
+        // ignore
+      }
+    }
+    const hostEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `${path.dirname(hostBin)}:${process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'}`,
+      OPENCODE_SERVER_PASSWORD: password,
+      XDG_DATA_HOME: xdgData,
+      XDG_CONFIG_HOME: xdgConfig,
+      XDG_STATE_HOME: xdgState,
+      XDG_CACHE_HOME: xdgCache,
+    };
+    proc = spawn(
+      hostBin,
+      ['serve', '--hostname', OPENCODE_SERVE_HOST, '--port', String(OPENCODE_SERVE_PORT), '--print-logs'],
+      {
+        cwd: process.cwd(),
+        env: hostEnv,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      },
+    );
+  } else {
+    const { command, env } = buildShellCommand();
+    proc = spawn(command[0], command.slice(1), {
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+  }
   runtime.proc = proc;
 
   let lastEmit = 0;
@@ -283,20 +348,28 @@ export async function startOpencodeServer(): Promise<OpencodeServerState> {
     emitState();
   });
 
-  // Launch opencode serve with ephemeral password passed via environment inside VM.
-  // Password contains only [A-Za-z0-9_-] from base64url, safe against shell interpretation.
-  const launchCmd = [
-    `export OPENCODE_SERVER_PASSWORD=${password}`,
-    `exec opencode serve --hostname ${OPENCODE_SERVE_HOST} --port ${OPENCODE_SERVE_PORT} --print-logs 2>&1`,
-  ].join(' && ');
+  if (scope === 'vm') {
+    // Launch opencode serve with ephemeral password passed via environment inside VM.
+    // Password contains only [A-Za-z0-9_-] from base64url, safe against shell interpretation.
+    const launchCmd = [
+      `export OPENCODE_SERVER_PASSWORD=${password}`,
+      `exec opencode serve --hostname ${OPENCODE_SERVE_HOST} --port ${OPENCODE_SERVE_PORT} --print-logs 2>&1`,
+    ].join(' && ');
 
-  try {
-    proc.stdin.write(`${launchCmd}\n`);
-  } catch (err) {
-    runtime.status = 'error';
-    runtime.error = err instanceof Error ? err.message : 'Gagal mengirim perintah ke VM.';
-    emitState();
-    throw new Error(runtime.error);
+    try {
+      proc.stdin.write(`${launchCmd}\n`);
+    } catch (err) {
+      runtime.status = 'error';
+      runtime.error = err instanceof Error ? err.message : 'Gagal mengirim perintah ke VM.';
+      emitState();
+      throw new Error(runtime.error);
+    }
+  } else {
+    try {
+      proc.stdin.end();
+    } catch {
+      // ignore
+    }
   }
 
   // Wait in the background until /api/info returns 200
@@ -313,7 +386,7 @@ export async function startOpencodeServer(): Promise<OpencodeServerState> {
         runtime.startedAt = Date.now();
         if (probe.version) runtime.version = `v${probe.version.replace(/^v/, '')}`;
         runtime.error = null;
-        pushLog('system', `OpenCode WebUI siap (${runtime.version || 'aktif'}).`);
+        pushLog('system', `OpenCode WebUI siap (${runtime.version || 'aktif'} · ${scope === 'host' ? 'Host / luar PRoot' : 'VM / PRoot'}).`);
         emitState();
         return;
       }
@@ -330,9 +403,10 @@ export async function startOpencodeServer(): Promise<OpencodeServerState> {
   return getOpencodeServerState();
 }
 
-export async function restartOpencodeServer(): Promise<OpencodeServerState> {
+export async function restartOpencodeServer(requestedScope?: OpencodeServeScope): Promise<OpencodeServerState> {
+  const nextScope = requestedScope === 'vm' || requestedScope === 'host' ? requestedScope : runtime.scope;
   await stopOpencodeServer();
-  return startOpencodeServer();
+  return startOpencodeServer(nextScope);
 }
 
 const HOP_BY_HOP_REQUEST = new Set([

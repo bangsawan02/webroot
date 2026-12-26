@@ -50,6 +50,21 @@ import {
   startOpencodeServer,
   stopOpencodeServer,
 } from './server/opencode-server.ts';
+import {
+  buildInstallScript as buildKasmvncInstallScript,
+  cancelKasmvncInstall,
+  KASMVNC_UI_MOUNT,
+  onKasmvncEvent,
+  proxyKasmvncHttp,
+  proxyKasmvncUpgrade,
+  refreshKasmvncRuntimeStatus,
+  removeKasmvnc,
+  resetKasmvncPassword,
+  setKasmvncProxyAuth,
+  startKasmvncInstall,
+  startKasmvncServer,
+  stopKasmvncServer,
+} from './server/kasmvnc.ts';
 
 dotenv.config();
 
@@ -360,6 +375,7 @@ async function buildStatusPayload(forceDisk = false) {
     })),
     opencode: getOpencodeStatus(),
     opencodeServer: getOpencodeServerState(),
+    kasmvnc: await refreshKasmvncRuntimeStatus(),
     sessions: listActiveSessions(),
   };
 }
@@ -382,13 +398,17 @@ async function startServer() {
   app.disable('x-powered-by');
   app.set('trust proxy', true);
 
-  // Mount OpenCode default WebUI reverse proxy BEFORE body parsers so POST/PUT/SSE stream untouched.
+  // Mount OpenCode & KasmVNC reverse proxies BEFORE body parsers so POST/PUT/SSE stream untouched.
   app.use((req, res, next) => {
     const qIndex = req.url.indexOf('?');
     const pathname = qIndex >= 0 ? req.url.slice(0, qIndex) : req.url;
     const search = qIndex >= 0 ? req.url.slice(qIndex) : '';
     if (pathname === OPENCODE_UI_MOUNT) {
       res.redirect(302, `${OPENCODE_UI_MOUNT}/${search}`);
+      return;
+    }
+    if (pathname === KASMVNC_UI_MOUNT) {
+      res.redirect(302, `${KASMVNC_UI_MOUNT}/${search}`);
       return;
     }
     next();
@@ -398,6 +418,9 @@ async function startServer() {
   });
   app.use(['/_assets', '/icons', '/site.webmanifest', '/social-share.png'], (req, res) => {
     proxyOpencodeHttp(req, res, isSameOrigin, true);
+  });
+  app.use(KASMVNC_UI_MOUNT, (req, res) => {
+    proxyKasmvncHttp(req, res, isSameOrigin);
   });
 
   app.use(express.json({ limit: '36mb' }));
@@ -468,6 +491,7 @@ async function startServer() {
   app.post('/api/vm/wipe', async (_req, res) => {
     try {
       await stopOpencodeServer();
+      await stopKasmvncServer();
       killAllSessions();
       wipeVmSync();
       res.json({ ok: true });
@@ -511,9 +535,11 @@ async function startServer() {
     res.json(getOpencodeServerState());
   });
 
-  app.post('/api/vm/opencode/server/start', async (_req, res) => {
+  app.post('/api/vm/opencode/server/start', async (req, res) => {
     try {
-      const serverState = await startOpencodeServer();
+      const rawScope = req.body?.scope;
+      const scope = rawScope === 'vm' || rawScope === 'host' ? rawScope : undefined;
+      const serverState = await startOpencodeServer(scope);
       res.status(202).json({ ok: true, opencodeServer: serverState });
     } catch (err) {
       res.status(409).json({ error: err instanceof Error ? err.message : 'Failed to start OpenCode server' });
@@ -529,12 +555,101 @@ async function startServer() {
     }
   });
 
-  app.post('/api/vm/opencode/server/restart', async (_req, res) => {
+  app.post('/api/vm/opencode/server/restart', async (req, res) => {
     try {
-      const serverState = await restartOpencodeServer();
+      const rawScope = req.body?.scope;
+      const scope = rawScope === 'vm' || rawScope === 'host' ? rawScope : undefined;
+      const serverState = await restartOpencodeServer(scope);
       res.status(202).json({ ok: true, opencodeServer: serverState });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to restart OpenCode server' });
+    }
+  });
+
+  // KasmVNC + XFCE + Firefox + OpenTunnel on-demand desktop installer & server
+  app.get('/api/vm/kasmvnc/status', async (_req, res) => {
+    res.json(await refreshKasmvncRuntimeStatus());
+  });
+
+  app.get('/api/vm/kasmvnc/script', (_req, res) => {
+    res.json({
+      content: buildKasmvncInstallScript(),
+      source: '/usr/local/bin/install-kasmvnc-xfce-firefox.sh',
+      fromNetwork: false,
+    });
+  });
+
+  app.post('/api/vm/kasmvnc/install', async (req, res) => {
+    try {
+      const kasmUser = typeof req.body?.kasmUser === 'string' ? req.body.kasmUser : undefined;
+      const kasmPass = typeof req.body?.kasmPass === 'string' ? req.body.kasmPass : undefined;
+      const routeName = typeof req.body?.routeName === 'string' ? req.body.routeName : undefined;
+      const skipTunnel = Boolean(req.body?.skipTunnel);
+      const kasmState = await startKasmvncInstall({ kasmUser, kasmPass, routeName, skipTunnel });
+      res.status(202).json({ ok: true, kasmvnc: kasmState });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to start KasmVNC install' });
+    }
+  });
+
+  app.post('/api/vm/kasmvnc/cancel', (_req, res) => {
+    res.json({ ok: cancelKasmvncInstall() });
+  });
+
+  app.post('/api/vm/kasmvnc/start', async (req, res) => {
+    try {
+      const kasmUser = typeof req.body?.kasmUser === 'string' ? req.body.kasmUser : undefined;
+      const kasmPass = typeof req.body?.kasmPass === 'string' ? req.body.kasmPass : undefined;
+      const routeName = typeof req.body?.routeName === 'string' ? req.body.routeName : undefined;
+      const skipTunnel = Boolean(req.body?.skipTunnel);
+      const kasmState = await startKasmvncServer({ kasmUser, kasmPass, routeName, skipTunnel });
+      res.json({ ok: true, kasmvnc: kasmState });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to start KasmVNC' });
+    }
+  });
+
+  app.post('/api/vm/kasmvnc/stop', async (_req, res) => {
+    try {
+      const kasmState = await stopKasmvncServer();
+      res.json({ ok: true, kasmvnc: kasmState });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to stop KasmVNC' });
+    }
+  });
+
+  app.post('/api/vm/kasmvnc/auth', async (req, res) => {
+    try {
+      const kasmUser = typeof req.body?.kasmUser === 'string' ? req.body.kasmUser : 'kasm';
+      const kasmPass = typeof req.body?.kasmPass === 'string' ? req.body.kasmPass : '';
+      if (!kasmPass.trim()) {
+        res.status(400).json({ error: 'Password KasmVNC wajib diisi.' });
+        return;
+      }
+      const kasmState = await setKasmvncProxyAuth(kasmUser, kasmPass);
+      res.json({ ok: true, kasmvnc: kasmState });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid KasmVNC credentials' });
+    }
+  });
+
+  app.post('/api/vm/kasmvnc/password', async (req, res) => {
+    try {
+      const kasmUser = typeof req.body?.kasmUser === 'string' ? req.body.kasmUser : undefined;
+      const kasmPass = typeof req.body?.kasmPass === 'string' ? req.body.kasmPass : undefined;
+      const result = await resetKasmvncPassword(kasmUser, kasmPass);
+      res.json({ ok: true, kasmvnc: result.kasmvnc, kasmPass: result.kasmPass });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update KasmVNC password' });
+    }
+  });
+
+  app.delete('/api/vm/kasmvnc', async (_req, res) => {
+    try {
+      const kasmState = await removeKasmvnc();
+      res.json({ ok: true, kasmvnc: kasmState });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to remove KasmVNC' });
     }
   });
 
@@ -648,6 +763,11 @@ async function startServer() {
       return;
     }
 
+    if (pathname === KASMVNC_UI_MOUNT || pathname.startsWith(`${KASMVNC_UI_MOUNT}/`) || pathname === '/websockify') {
+      proxyKasmvncUpgrade(req, socket, head, isSameOrigin);
+      return;
+    }
+
     socket.destroy();
   });
 
@@ -660,6 +780,10 @@ async function startServer() {
   });
 
   onOpencodeServerEvent((event, payload) => {
+    broadcastJson(allClients, { type: event, payload });
+  });
+
+  onKasmvncEvent((event, payload) => {
     broadcastJson(allClients, { type: event, payload });
   });
 
@@ -808,6 +932,7 @@ async function startServer() {
 
   const shutdown = () => {
     void stopOpencodeServer();
+    void stopKasmvncServer();
     killAllSessions();
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 2000).unref();

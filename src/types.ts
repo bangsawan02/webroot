@@ -99,12 +99,52 @@ export interface OpencodeServerLog {
 
 export interface OpencodeServerState {
   status: 'stopped' | 'starting' | 'running' | 'error';
+  scope?: 'host' | 'vm';
   port: number;
   mountPath: string;
   version: string | null;
   startedAt: number | null;
   error: string | null;
   logs: OpencodeServerLog[];
+}
+
+export type KasmvncPhase =
+  | 'idle'
+  | 'preparing'
+  | 'installing-kasmvnc'
+  | 'installing-xfce'
+  | 'configuring'
+  | 'installing-firefox'
+  | 'starting-vnc'
+  | 'starting-tunnel'
+  | 'done'
+  | 'error';
+
+export type KasmvncServerStatus = 'stopped' | 'starting' | 'running' | 'error';
+
+export interface KasmvncLog {
+  ts: number;
+  stream: 'stdout' | 'stderr' | 'system';
+  line: string;
+}
+
+export interface KasmvncState {
+  installed: boolean;
+  installing: boolean;
+  phase: KasmvncPhase;
+  step: number;
+  totalSteps: number;
+  progress: number;
+  serverStatus: KasmvncServerStatus;
+  port: number;
+  display: number;
+  mountPath: string;
+  kasmUser: string;
+  hasProxyAuth: boolean;
+  publicUrl: string | null;
+  firefoxVersion: string | null;
+  error: string | null;
+  logs: KasmvncLog[];
 }
 
 export interface VmStatus {
@@ -118,6 +158,7 @@ export interface VmStatus {
   distros: DistroOption[];
   opencode?: OpencodeState;
   opencodeServer?: OpencodeServerState;
+  kasmvnc?: KasmvncState;
   sessions: SessionInfo[];
 }
 
@@ -311,6 +352,18 @@ export const QUICK_COMMANDS: QuickCommand[] = [
     label: 'Install OpenCode v2.5.1 (curl)',
     description: 'Jalankan installer resmi opencode.ai/install versi 2.5.1 di shell',
     command: 'apt-get update && apt-get install -y curl ca-certificates && VERSION=2.5.1 curl -fsSL https://opencode.ai/install | VERSION=2.5.1 bash\n',
+  },
+  {
+    id: 'kasmvnc-status',
+    label: 'Cek KasmVNC & OpenTunnel',
+    description: 'Lihat sesi vncserver dan status tunnel OpenTunnel aktif',
+    command: 'vncserver -list 2>/dev/null || echo "KasmVNC belum berjalan"; command -v opentunnel >/dev/null && opentunnel status || true\n',
+  },
+  {
+    id: 'kasmvnc-logs',
+    label: 'Log KasmVNC',
+    description: 'Lihat 40 baris terakhir log sesi KasmVNC (~/.vnc/*.log)',
+    command: 'tail -n 40 ~/.vnc/*.log 2>/dev/null || echo "Belum ada log KasmVNC"\n',
   },
   {
     id: 'clear',
