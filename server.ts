@@ -53,6 +53,7 @@ import {
 import {
   buildInstallScript as buildKasmvncInstallScript,
   cancelKasmvncInstall,
+  getKasmvncState,
   KASMVNC_UI_MOUNT,
   onKasmvncEvent,
   proxyKasmvncHttp,
@@ -358,6 +359,81 @@ function listActiveSessions() {
     exitCode: s.exitCode,
     clients: s.clients.size,
   }));
+}
+
+let autoProvisionRunning = false;
+
+async function waitUntil(predicate: () => boolean, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+  return predicate();
+}
+
+// Pasca-publish otomatis, tanpa klik: setelah VM selesai dipasang
+// (tarball ubuntu-base selesai di-extract, event 'vm:ready') atau
+// saat server start dengan VM yang sudah ada, jalankan sekuensial:
+//   1. apt-get update + apt-utils, git, python3 (on-demand di VM)
+//   2. KasmVNC + XFCE + Firefox, bila desktop belum terpasang
+// Sekuensial agar tidak tabrakan apt lock antar-installer (tahap 1
+// menunggu selesai sebelum tahap 2 mulai). VM_AUTO_INSTALL=0
+// mematikan seluruhnya; tombol manual di UI tetap berfungsi sebagai
+// retry. Password KasmVNC auto-install: env KASMVNC_PASSWORD bila
+// di-set, selain itu digenerate dan disimpan (0600) di
+// /root/.kasm-auto-password di dalam VM. Tunnel publik default mati
+// untuk auto-install (KASMVNC_AUTO_TUNNEL=1 untuk menyalakannya).
+async function autoProvisionVm(reason: string): Promise<void> {
+  if (process.env.VM_AUTO_INSTALL === '0') return;
+  if (autoProvisionRunning || !isVmInstalled()) return;
+  autoProvisionRunning = true;
+  try {
+    console.log(`[auto-provision] mulai (${reason}): apt update + apt-utils git python3, lalu KasmVNC/XFCE/Firefox bila belum terpasang`);
+    if (getGitOnDemandState().busy) {
+      await waitUntil(() => !getGitOnDemandState().busy, 20 * 60 * 1000);
+    }
+    const beforeGit = getGitOnDemandState();
+    if (!(beforeGit.gitInstalled && beforeGit.pythonInstalled && beforeGit.aptUtilsInstalled)) {
+      try {
+        startGitOnDemandInstall();
+        await waitUntil(() => !getGitOnDemandState().busy, 20 * 60 * 1000);
+      } catch (err) {
+        console.error('[auto-provision] tahap apt-utils/git/python3 gagal:', err instanceof Error ? err.message : String(err));
+      }
+    }
+    const afterGit = getGitOnDemandState();
+    console.log(`[auto-provision] tahap 1 selesai: git=${afterGit.gitInstalled} python3=${afterGit.pythonInstalled} apt-utils=${afterGit.aptUtilsInstalled}${afterGit.error ? ` error=${afterGit.error}` : ''}`);
+
+    const kasm = getKasmvncState();
+    if (!kasm.installing && !kasm.installed) {
+      const envPass = (process.env.KASMVNC_PASSWORD || '').trim();
+      const kasmPass = envPass || crypto.randomBytes(9).toString('hex');
+      try {
+        await startKasmvncInstall({
+          kasmPass,
+          skipTunnel: process.env.KASMVNC_AUTO_TUNNEL !== '1',
+        });
+        if (!envPass) {
+          try {
+            const passFile = path.join(FREEROOT_DIR, 'root', '.kasm-auto-password');
+            fs.mkdirSync(path.dirname(passFile), { recursive: true });
+            fs.writeFileSync(passFile, `user=kasm\npassword=${kasmPass}\n`, { mode: 0o600 });
+            console.log('[auto-provision] password KasmVNC tersimpan di /root/.kasm-auto-password (di dalam VM)');
+          } catch {
+            // ignore — password tetap bisa di-reset dari panel
+          }
+        }
+        await waitUntil(() => !getKasmvncState().installing, 30 * 60 * 1000);
+      } catch (err) {
+        console.error('[auto-provision] tahap KasmVNC/XFCE/Firefox gagal:', err instanceof Error ? err.message : String(err));
+      }
+    }
+    const afterKasm = getKasmvncState();
+    console.log(`[auto-provision] selesai (${reason}): desktop installed=${afterKasm.installed} phase=${afterKasm.phase}${afterKasm.error ? ` error=${afterKasm.error}` : ''}`);
+  } finally {
+    autoProvisionRunning = false;
+  }
 }
 
 async function buildStatusPayload(forceDisk = false) {
@@ -841,6 +917,11 @@ async function startServer() {
 
   onVmEvent((event, payload) => {
     broadcastJson(allClients, { type: event, payload });
+    if (event === 'vm:ready') {
+      // Publish selesai (tarball selesai di-extract): langsung
+      // auto-provision apt-utils/git/python3 + desktop, tanpa klik.
+      void autoProvisionVm('vm:ready').catch(() => { /* sudah dilog di dalam */ });
+    }
   });
 
   onOpencodeEvent((event, payload) => {
@@ -1014,6 +1095,9 @@ async function startServer() {
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Freeroot Terminal WebUI listening on http://0.0.0.0:${PORT}`);
+    // VM yang sudah terpasang dari sesi sebelumnya: lengkapi yang
+    // belum ada (apt-utils/git/python3, lalu desktop) otomatis.
+    void autoProvisionVm('server-start').catch(() => { /* sudah dilog di dalam */ });
   });
 }
 

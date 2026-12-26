@@ -1374,7 +1374,7 @@ export default function App() {
                       <div className="flex items-center justify-between gap-2 text-xs">
                         <span className="inline-flex items-center gap-1.5 text-slate-300">
                           <GitBranch className="w-3.5 h-3.5 text-emerald-400" />
-                          Git (VM)
+                          Git + Python (VM)
                         </span>
                         <span
                           className={
@@ -1388,7 +1388,7 @@ export default function App() {
                           {status?.gitOnDemand?.busy
                             ? 'Memasang...'
                             : status?.gitOnDemand?.gitInstalled
-                              ? `Terpasang${status.gitOnDemand.gitVersion ? ` · ${status.gitOnDemand.gitVersion}` : ''}`
+                              ? `Terpasang${status.gitOnDemand.gitVersion ? ` · ${status.gitOnDemand.gitVersion}` : ''}${status.gitOnDemand.pythonVersion ? ` · ${status.gitOnDemand.pythonVersion}` : ''}`
                               : 'Belum terpasang'}
                         </span>
                       </div>
@@ -1406,7 +1406,7 @@ export default function App() {
                         <div className="flex items-center gap-1.5">
                           <span className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md bg-slate-800 text-xs text-slate-200">
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            Memasang git di VM...
+                            Memasang apt-utils, git, python3 di VM...
                           </span>
                           <button
                             type="button"
@@ -1423,7 +1423,7 @@ export default function App() {
                           className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-800/80 hover:bg-emerald-600 text-xs font-medium text-slate-100 transition-colors cursor-pointer"
                         >
                           <GitBranch className="w-3.5 h-3.5" />
-                          {status?.gitOnDemand?.gitInstalled ? 'Siapkan Ulang Git' : 'Pasang Git On-Demand'}
+                          {status?.gitOnDemand?.gitInstalled ? 'Siapkan Ulang Git + Python' : 'Pasang Git + Python On-Demand'}
                         </button>
                       )}
                     </div>

@@ -4,14 +4,23 @@ import path from 'node:path';
 import { buildShellCommand, FREEROOT_DIR, installState, isVmInstalled } from './freeroot.ts';
 
 // ---------------------------------------------------------------------------
-// On-demand Git setup INSIDE the FreeRoot VM (terminal environment).
-// Adapted (git-only subset) from bangsawan02/kasmvnc
-// scripts/on-demand.sh: ensure the `git` binary exists in the environment
-// the user/agent actually works in, create the git workspace dir
+// On-demand Git + Python3 setup INSIDE the FreeRoot VM (terminal env).
+// Adapted (subset) from bangsawan02/kasmvnc scripts/on-demand.sh:
+// ensure the `git` and `python3` binaries exist in the environment the
+// user/agent actually works in, create the git workspace dir
 // (/root/git in-VM, ON_DEMAND_GIT_DIR to override), mark it
-// safe.directory, and verify — installing git via apt only when missing.
-// The gh/python3/ss/firefox + desktop parts of upstream on-demand.sh are
-// intentionally NOT included here (git saja).
+// safe.directory, and verify — installing missing tools via apt only.
+// gh/ss/firefox + desktop parts of upstream on-demand.sh are NOT
+// included here.
+//
+// Auto-install: autoProvisionVm() in server.ts runs this automatically
+// (no button click) when the VM install finishes ('vm:ready') and
+// when the applet server starts with an already installed VM, then
+// continues to the KasmVNC+XFCE+Firefox install. Set
+// VM_AUTO_INSTALL=0 to opt out entirely; the manual
+// POST /api/vm/git/on-demand button stays as a retry path. apt calls
+// retry while the dpkg lock is held (e.g. a concurrent KasmVNC apt
+// install) instead of failing on the first attempt.
 // ---------------------------------------------------------------------------
 
 const MAX_LOGS = 120;
@@ -20,6 +29,9 @@ export interface GitOnDemandState {
   vmInstalled: boolean;
   gitInstalled: boolean;
   gitVersion: string | null;
+  pythonInstalled: boolean;
+  pythonVersion: string | null;
+  aptUtilsInstalled: boolean;
   /** In-VM git workspace dir (default /root/git). */
   gitDir: string;
   gitDirReady: boolean;
@@ -39,6 +51,7 @@ interface RuntimeState {
   error: string | null;
   lastResult: string | null;
   gitVersion: string | null;
+  pythonVersion: string | null;
   logs: GitOnDemandLog[];
   proc: ChildProcessWithoutNullStreams | null;
   aborted: boolean;
@@ -50,6 +63,7 @@ const runtime: RuntimeState = {
   error: null,
   lastResult: null,
   gitVersion: null,
+  pythonVersion: null,
   logs: [],
   proc: null,
   aborted: false,
@@ -76,6 +90,15 @@ function gitDirHostPath(): string {
   return path.join(FREEROOT_DIR, gitDirVm());
 }
 
+function pythonBinHostPath(): string {
+  return path.join(FREEROOT_DIR, 'usr', 'bin', 'python3');
+}
+
+function aptUtilsBinHostPath(): string {
+  // apt-utils ships apt-ftparchive (absent from the plain apt package).
+  return path.join(FREEROOT_DIR, 'usr', 'bin', 'apt-ftparchive');
+}
+
 export function getGitOnDemandState(): GitOnDemandState {
   const vmInstalled = isVmInstalled();
   let gitDirReady = false;
@@ -88,6 +111,9 @@ export function getGitOnDemandState(): GitOnDemandState {
     vmInstalled,
     gitInstalled: vmInstalled && fs.existsSync(gitBinHostPath()),
     gitVersion: runtime.gitVersion,
+    pythonInstalled: vmInstalled && fs.existsSync(pythonBinHostPath()),
+    pythonVersion: runtime.pythonVersion,
+    aptUtilsInstalled: vmInstalled && fs.existsSync(aptUtilsBinHostPath()),
     gitDir: gitDirVm(),
     gitDirReady,
     busy: runtime.busy,
@@ -114,8 +140,10 @@ function pushLog(raw: string): void {
     const line = piece.trim();
     if (!line) continue;
     runtime.logs.push({ ts: Date.now(), line: line.length > 420 ? `${line.slice(0, 420)}...` : line });
-    const versionMatch = line.match(/git version [^\s]+/i);
+    const versionMatch = line.match(/git version [^\s,]+/i);
     if (versionMatch) runtime.gitVersion = versionMatch[0];
+    const pythonMatch = line.match(/Python [^\s,]+/i);
+    if (pythonMatch) runtime.pythonVersion = pythonMatch[0];
   }
   if (runtime.logs.length > MAX_LOGS) {
     runtime.logs.splice(0, runtime.logs.length - MAX_LOGS);
@@ -126,36 +154,65 @@ export function buildGitOnDemandScript(): string {
   return `#!/usr/bin/env bash
 # ============================================================================
 # on-demand-git.sh (di dalam VM FreeRoot, HOME=/root)
-# Varian git-only dari bangsawan02/kasmvnc scripts/on-demand.sh:
-# pastikan git terpasang, siapkan direktori kerja git, tandai
-# safe.directory, lalu verifikasi. Idempotent — aman dijalankan ulang.
+# Subset dari bangsawan02/kasmvnc scripts/on-demand.sh: pastikan
+# apt-utils, git, dan python3 terpasang (apt-get update dulu, dengan
+# retry saat dpkg lock dipegang proses apt lain), siapkan direktori
+# kerja git, tandai safe.directory, lalu verifikasi ketiganya.
+# Idempotent — aman dijalankan ulang; tanpa paket yang kurang, apt
+# tidak dijalankan sama sekali.
 # ============================================================================
 set -u
 export DEBIAN_FRONTEND=noninteractive
 
 GIT_DIR="\${ON_DEMAND_GIT_DIR:-${gitDirVm()}}"
 
-echo "[on-demand-git] menyiapkan direktori git: $GIT_DIR"
-mkdir -p "$GIT_DIR" || { echo "[on-demand-git] ERROR: gagal membuat $GIT_DIR" >&2; exit 1; }
+echo "[on-demand] menyiapkan direktori git: $GIT_DIR"
+mkdir -p "$GIT_DIR" || { echo "[on-demand] ERROR: gagal membuat $GIT_DIR" >&2; exit 1; }
 chmod 755 "$GIT_DIR" 2>/dev/null || true
 
-if ! command -v git >/dev/null 2>&1; then
-  echo "[on-demand-git] git belum terpasang, memasang via apt-get..."
-  apt-get update -qq || true
-  apt-get install -y --no-install-recommends git || apt-get install -y git
+apt_install_retry() {
+  attempt=0
+  while [ "$attempt" -lt 30 ]; do
+    if apt-get update -qq && apt-get install -y --no-install-recommends "$@"; then
+      return 0
+    fi
+    attempt=$((attempt + 1))
+    echo "[on-demand] apt gagal (mungkin dpkg lock), percobaan $attempt/30, tunggu 10 detik..." >&2
+    sleep 10
+  done
+  # Fallback terakhir tanpa update/recommends (perilaku lama).
+  apt-get install -y "$@"
+}
+
+need=""
+command -v git >/dev/null 2>&1 || need="\${need} git"
+command -v python3 >/dev/null 2>&1 || need="\${need} python3"
+dpkg -s apt-utils >/dev/null 2>&1 || need="\${need} apt-utils"
+
+if [ -n "$need" ]; then
+  echo "[on-demand] memasang via apt-get:$need"
+  apt_install_retry $need
 fi
 
+missing=0
 if command -v git >/dev/null 2>&1; then
   if ! git config --global --get-all safe.directory 2>/dev/null | grep -qxF "$GIT_DIR"; then
     git config --global --add safe.directory "$GIT_DIR" 2>/dev/null || true
   fi
-  echo "[on-demand-git] ok: git ($(command -v git)) — $(git --version)"
 else
-  echo "[on-demand-git] ERROR: git masih tidak ditemukan setelah instalasi" >&2
+  echo "[on-demand] ERROR: git masih tidak ditemukan setelah instalasi" >&2
+  missing=1
+fi
+command -v python3 >/dev/null 2>&1 || { echo "[on-demand] ERROR: python3 masih tidak ditemukan setelah instalasi" >&2; missing=1; }
+dpkg -s apt-utils >/dev/null 2>&1 || { echo "[on-demand] ERROR: apt-utils masih tidak terpasang setelah instalasi" >&2; missing=1; }
+
+if [ "$missing" -ne 0 ]; then
   exit 1
 fi
 
-echo "[on-demand-git] ok: git dir siap: $GIT_DIR"
+echo "[on-demand] ok: git ($(command -v git)) — $(git --version)"
+echo "[on-demand] ok: python3 ($(command -v python3)) — $(python3 --version)"
+echo "[on-demand] ok: apt-utils terpasang, git dir siap: $GIT_DIR"
 `;
 }
 
@@ -194,7 +251,7 @@ export function startGitOnDemandInstall(): GitOnDemandState {
     throw new Error('Instalasi VM sedang berjalan; tunggu selesai terlebih dahulu.');
   }
   if (runtime.busy) {
-    throw new Error('Instalasi git on-demand sedang berjalan.');
+    throw new Error('On-demand apt-utils/git/python3 sedang berjalan.');
   }
 
   writeGitOnDemandScriptToVm();
@@ -205,7 +262,7 @@ export function startGitOnDemandInstall(): GitOnDemandState {
   runtime.error = null;
   runtime.lastResult = null;
   runtime.logs = [];
-  pushLog(`Memulai setup git on-demand di VM (git dir=${gitDirVm()})...`);
+  pushLog(`Memulai setup on-demand di VM: apt update + apt-utils, git, python3 (git dir=${gitDirVm()})...`);
   emitState();
 
   void (async () => {
@@ -222,17 +279,22 @@ export function startGitOnDemandInstall(): GitOnDemandState {
       runtime.busy = false;
 
       if (runtime.aborted) {
-        runtime.error = 'Setup git on-demand dibatalkan.';
+        runtime.error = 'Setup on-demand dibatalkan.';
         emitState();
         return;
       }
-      if (exitCode !== 0 || !fs.existsSync(gitBinHostPath())) {
-        runtime.error = `Setup git on-demand gagal (kode keluar ${exitCode}).`;
+      if (
+        exitCode !== 0 ||
+        !fs.existsSync(gitBinHostPath()) ||
+        !fs.existsSync(pythonBinHostPath()) ||
+        !fs.existsSync(aptUtilsBinHostPath())
+      ) {
+        runtime.error = `Setup on-demand gagal (kode keluar ${exitCode}).`;
         pushLog(runtime.error);
         emitState();
         return;
       }
-      runtime.lastResult = `Git siap di VM (${runtime.gitVersion || 'terpasang'}, direktori ${gitDirVm()} + safe.directory disiapkan).`;
+      runtime.lastResult = `Git + Python3 siap di VM (${runtime.gitVersion || 'git terpasang'}, ${runtime.pythonVersion || 'python3 terpasang'}, apt-utils terpasang, direktori ${gitDirVm()} + safe.directory disiapkan).`;
       pushLog(runtime.lastResult);
       emitState();
     } catch (err) {
