@@ -555,6 +555,65 @@ export default function App() {
     }
   };
 
+  const handleBackupFirefox = async (push: boolean) => {
+    setActionError(null);
+    setKasmBusy(true);
+    try {
+      const res = await fetch('/api/vm/kasmvnc/firefox-backup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ push }),
+      });
+      const data = (await res.json()) as { kasmvnc?: KasmvncState; error?: string };
+      if (!res.ok) throw new Error(data.error || 'Gagal memulai backup Firefox.');
+      if (data.kasmvnc) {
+        setStatus((prev) => (prev ? { ...prev, kasmvnc: data.kasmvnc } : prev));
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Gagal memulai backup Firefox.');
+    } finally {
+      setKasmBusy(false);
+    }
+  };
+
+  const handleRestoreFirefox = async (force: boolean) => {
+    setActionError(null);
+    setKasmBusy(true);
+    try {
+      const res = await fetch('/api/vm/kasmvnc/firefox-restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force }),
+      });
+      const data = (await res.json()) as { kasmvnc?: KasmvncState; error?: string };
+      if (!res.ok) throw new Error(data.error || 'Gagal memulihkan profil Firefox.');
+      if (data.kasmvnc) {
+        setStatus((prev) => (prev ? { ...prev, kasmvnc: data.kasmvnc } : prev));
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Gagal memulihkan profil Firefox.');
+    } finally {
+      setKasmBusy(false);
+    }
+  };
+
+  const handleSyncRepo = async () => {
+    setActionError(null);
+    setKasmBusy(true);
+    try {
+      const res = await fetch('/api/vm/kasmvnc/sync-repo', { method: 'POST' });
+      const data = (await res.json()) as { kasmvnc?: KasmvncState; error?: string };
+      if (!res.ok) throw new Error(data.error || 'Gagal memulai sync repo.');
+      if (data.kasmvnc) {
+        setStatus((prev) => (prev ? { ...prev, kasmvnc: data.kasmvnc } : prev));
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Gagal memulai sync repo.');
+    } finally {
+      setKasmBusy(false);
+    }
+  };
+
   const handleRemoveKasmvnc = async () => {
     setActionError(null);
     setKasmBusy(true);
@@ -1466,6 +1525,9 @@ export default function App() {
                 onStopServer={() => void handleStopKasmvnc()}
                 onUnlockProxy={(u, p) => void handleUnlockKasmvnc(u, p)}
                 onResetPassword={(u, p) => handleResetKasmvncPassword(u, p)}
+                onBackupFirefox={(push) => void handleBackupFirefox(push)}
+                onRestoreFirefox={(force) => void handleRestoreFirefox(force)}
+                onSyncRepo={() => void handleSyncRepo()}
                 onViewScript={() => void handleViewKasmvncScript()}
                 onSwitchToTerminal={() => setViewMode('terminal')}
               />

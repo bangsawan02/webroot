@@ -1,4 +1,5 @@
 import {
+  Archive,
   Check,
   Copy,
   Download,
@@ -8,11 +9,12 @@ import {
   Monitor,
   Play,
   RefreshCw,
+  RotateCcw,
   Square,
   Terminal as TerminalIcon,
 } from 'lucide-react';
 import { useState } from 'react';
-import type { KasmvncState } from '../types';
+import { formatBytes, type KasmvncState } from '../types';
 
 interface KasmVncPaneProps {
   active: boolean;
@@ -24,6 +26,9 @@ interface KasmVncPaneProps {
   onStopServer: () => void;
   onUnlockProxy: (kasmUser: string, kasmPass: string) => void;
   onResetPassword: (kasmUser?: string, kasmPass?: string) => Promise<string | null>;
+  onBackupFirefox: (push: boolean) => void;
+  onRestoreFirefox: (force: boolean) => void;
+  onSyncRepo: () => void;
   onViewScript: () => void;
   onSwitchToTerminal: () => void;
 }
@@ -74,6 +79,9 @@ export function KasmVncPane({
   onStopServer,
   onUnlockProxy,
   onResetPassword,
+  onBackupFirefox,
+  onRestoreFirefox,
+  onSyncRepo,
   onViewScript,
   onSwitchToTerminal,
 }: KasmVncPaneProps) {
@@ -85,6 +93,7 @@ export function KasmVncPane({
   const [unlockPass, setUnlockPass] = useState('');
   const [sessionPass, setSessionPass] = useState<string | null>(null);
   const [showPassPanel, setShowPassPanel] = useState(false);
+  const [showFirefoxPanel, setShowFirefoxPanel] = useState(false);
   const [newPassInput, setNewPassInput] = useState('');
   const [copiedKey, setCopiedKey] = useState<'url' | 'pass' | null>(null);
 
@@ -103,6 +112,28 @@ export function KasmVncPane({
       setTimeout(() => setCopiedKey(null), 1500);
     } catch {
       // ignore clipboard errors inside iframe
+    }
+  };
+
+  const firefoxBackup = kasmvnc?.firefoxBackup;
+  const firefoxBusy = Boolean(firefoxBackup?.busy);
+
+  const handleRestoreClick = (force: boolean) => {
+    const message = force
+      ? 'Paksa pulihkan profil Firefox dari arsip backup? Profil aktif saat ini TIDAK dihapus — dipindah ke folder *.pre-restore-<timestamp>. Desktop harus berhenti.'
+      : 'Pulihkan profil Firefox dari arsip backup? Bila profil aktif sudah valid, profil itu tetap dipertahankan (hanya profil kosong/hilang yang diganti). Desktop harus berhenti.';
+    if (window.confirm(message)) {
+      onRestoreFirefox(force);
+    }
+  };
+
+  const handleSyncRepoClick = () => {
+    if (
+      window.confirm(
+        'Sync repo sekarang? Script akan fetch upstream lalu git reset --hard + clean -fd (perubahan lokal yang belum di-commit dibuang). Bila bukan git checkout, sync dilewati dengan aman.',
+      )
+    ) {
+      onSyncRepo();
     }
   };
 
@@ -190,6 +221,21 @@ export function KasmVncPane({
             >
               <KeyRound className="w-3 h-3" />
               <span className="hidden sm:inline">Password</span>
+            </button>
+          )}
+          {installed && !installing && (
+            <button
+              type="button"
+              onClick={() => setShowFirefoxPanel((v) => !v)}
+              title="Backup, restore profil Firefox & sync repo"
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded transition-colors cursor-pointer whitespace-nowrap ${
+                showFirefoxPanel
+                  ? 'bg-slate-800 text-emerald-300'
+                  : 'hover:bg-slate-800 text-slate-400 hover:text-slate-100'
+              }`}
+            >
+              {firefoxBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <Archive className="w-3 h-3" />}
+              <span className="hidden sm:inline">Firefox</span>
             </button>
           )}
           {installed && serverStatus === 'running' && (
@@ -280,6 +326,133 @@ export function KasmVncPane({
               {newPassInput.trim() ? 'Terapkan' : 'Buat Acak Baru'}
             </button>
           </div>
+        </div>
+      )}
+
+      {/* Firefox backup / restore / sync panel */}
+      {installed && !installing && showFirefoxPanel && (
+        <div className="shrink-0 px-3 py-2 border-b border-slate-800/80 bg-[#0D1219] text-xs space-y-2">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-400">
+            <span>
+              Arsip:{' '}
+              <code className="font-mono text-slate-100">
+                {firefoxBackup?.archiveExists
+                  ? `${formatBytes(firefoxBackup.archiveBytes || 0)}${
+                      firefoxBackup.archiveUpdatedAt
+                        ? ` · ${new Date(firefoxBackup.archiveUpdatedAt).toLocaleString()}`
+                        : ''
+                    }`
+                  : 'belum ada (firefox-profile.tar.gz)'}
+              </code>
+            </span>
+            <span>
+              Profil live:{' '}
+              <code className="font-mono text-slate-100">
+                {firefoxBackup?.liveProfileExists
+                  ? `ada (${firefoxBackup.liveProfileDir})`
+                  : `belum ada (${firefoxBackup?.liveProfileDir || '-'})`}
+              </code>
+            </span>
+            <span>
+              Repo git: <code className="font-mono text-slate-100">{firefoxBackup?.repoIsGit ? 'ya' : 'tidak'}</code>
+            </span>
+            <span>
+              GH_TOKEN:{' '}
+              <code className="font-mono text-slate-100">{firefoxBackup?.hasGhToken ? 'ada' : 'tidak ada'}</code>
+            </span>
+            {firefoxBackup?.lastBackupAt && (
+              <span>
+                Backup terakhir sesi ini:{' '}
+                <code className="font-mono text-slate-100">
+                  {new Date(firefoxBackup.lastBackupAt).toLocaleString()}
+                </code>
+              </span>
+            )}
+          </div>
+
+          {firefoxBusy && (
+            <div className="flex items-center gap-2 text-amber-300">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              <span>
+                {firefoxBackup?.action === 'backup'
+                  ? 'Membackup profil Firefox...'
+                  : firefoxBackup?.action === 'restore'
+                    ? 'Memulihkan profil Firefox...'
+                    : 'Sync repo berjalan...'}
+              </span>
+            </div>
+          )}
+          {firefoxBackup?.lastResult && !firefoxBusy && (
+            <p className="text-emerald-300 break-words">{firefoxBackup.lastResult}</p>
+          )}
+          {firefoxBackup?.error && !firefoxBusy && <p className="text-red-300 break-words">{firefoxBackup.error}</p>}
+          {firefoxBackup && firefoxBackup.output.length > 0 && (
+            <div className="rounded border border-slate-800 bg-[#090C10] px-2 py-1.5 font-mono text-[10px] leading-relaxed text-slate-400 max-h-28 overflow-y-auto console-scroll">
+              {firefoxBackup.output.map((line, idx) => (
+                <div key={`${idx}-${line}`} className="break-words">
+                  {line}
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              disabled={busy || firefoxBusy || !firefoxBackup?.liveProfileExists}
+              onClick={() => onBackupFirefox(true)}
+              title="Backup profil Firefox, commit arsipnya & push ke GitHub (butuh git checkout + GH_TOKEN)"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-[11px] font-medium text-white cursor-pointer whitespace-nowrap"
+            >
+              <Archive className="w-3 h-3" />
+              Backup + Push
+            </button>
+            <button
+              type="button"
+              disabled={busy || firefoxBusy || !firefoxBackup?.liveProfileExists}
+              onClick={() => onBackupFirefox(false)}
+              title="Backup profil Firefox ke firefox-profile.tar.gz lokal saja, tanpa commit/push"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-slate-700 hover:bg-slate-800 disabled:opacity-50 text-[11px] font-medium text-slate-200 cursor-pointer whitespace-nowrap"
+            >
+              <Download className="w-3 h-3" />
+              Backup Lokal
+            </button>
+            <button
+              type="button"
+              disabled={busy || firefoxBusy || !firefoxBackup?.archiveExists || serverStatus === 'running' || serverStatus === 'starting'}
+              onClick={() => handleRestoreClick(false)}
+              title="Pulihkan dari arsip; profil aktif yang valid tetap dipertahankan"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-slate-700 hover:bg-slate-800 disabled:opacity-50 text-[11px] font-medium text-slate-200 cursor-pointer whitespace-nowrap"
+            >
+              <RotateCcw className="w-3 h-3" />
+              Pulihkan
+            </button>
+            <button
+              type="button"
+              disabled={busy || firefoxBusy || !firefoxBackup?.archiveExists || serverStatus === 'running' || serverStatus === 'starting'}
+              onClick={() => handleRestoreClick(true)}
+              title="Paksa timpa profil aktif dari arsip (profil lama dipindah ke *.pre-restore-*)"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-amber-900/70 hover:bg-amber-950/60 disabled:opacity-50 text-[11px] font-medium text-amber-300 cursor-pointer whitespace-nowrap"
+            >
+              <RotateCcw className="w-3 h-3" />
+              Paksa Pulihkan
+            </button>
+            <button
+              type="button"
+              disabled={busy || firefoxBusy}
+              onClick={handleSyncRepoClick}
+              title="Fetch upstream lalu reset --hard + clean -fd (scripts/sync-repo.sh)"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-slate-700 hover:bg-slate-800 disabled:opacity-50 text-[11px] font-medium text-slate-200 cursor-pointer whitespace-nowrap"
+            >
+              <RefreshCw className="w-3 h-3" />
+              Sync Repo
+            </button>
+          </div>
+          <p className="text-[11px] text-slate-500 leading-relaxed">
+            Arsip berisi password &amp; cookie Firefox — repo GitHub tujuan backup <strong>harus private</strong>. Restore
+            tanpa paksa tidak menimpa profil yang sudah valid; backup otomatis lokal dibuat saat desktop dihentikan (
+            <code className="font-mono">FIREFOX_BACKUP=0</code> untuk mematikan).
+          </p>
         </div>
       )}
 

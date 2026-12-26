@@ -6,6 +6,7 @@ import net from 'node:net';
 import path from 'node:path';
 import type { Duplex } from 'node:stream';
 import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import type { Request, Response } from 'express';
 import { buildShellCommand, FREEROOT_DIR, getArchPair, isVmInstalled } from './freeroot.ts';
 
@@ -16,6 +17,12 @@ export const KASMVNC_HOST = '127.0.0.1';
 export const KASMVNC_PORT = Number.parseInt(process.env.KASMVNC_PORT || '8444', 10);
 export const KASMVNC_DISPLAY = 1;
 const MAX_LOGS = 180;
+
+// Host-side project root (this file lives in server/) and the Firefox
+// profile archive tracked at its root, mirroring bangsawan02/kasmvnc
+// (scripts/backup-firefox.sh + firefox-profile.tar.gz at repo root).
+const HOST_ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+export const FIREFOX_BACKUP_FILE = path.join(HOST_ROOT_DIR, 'firefox-profile.tar.gz');
 
 export type KasmvncPhase =
   | 'idle'
@@ -37,6 +44,26 @@ export interface KasmvncLog {
   line: string;
 }
 
+export type FirefoxBackupAction = 'backup' | 'restore' | 'sync';
+
+export interface FirefoxBackupState {
+  archiveExists: boolean;
+  archiveBytes: number;
+  archiveUpdatedAt: string | null;
+  liveProfileExists: boolean;
+  /** Display path: /root/.mozilla/firefox (in-VM) or the host path. */
+  liveProfileDir: string;
+  repoIsGit: boolean;
+  hasGhToken: boolean;
+  busy: boolean;
+  action: FirefoxBackupAction | null;
+  lastResult: string | null;
+  lastBackupAt: string | null;
+  error: string | null;
+  /** Last lines of the most recent backup/restore/sync script run. */
+  output: string[];
+}
+
 export interface KasmvncState {
   installed: boolean;
   installing: boolean;
@@ -54,6 +81,7 @@ export interface KasmvncState {
   firefoxVersion: string | null;
   error: string | null;
   logs: KasmvncLog[];
+  firefoxBackup: FirefoxBackupState;
 }
 
 export interface KasmvncInstallOptions {
@@ -78,6 +106,12 @@ interface RuntimeState {
   proc: ChildProcessWithoutNullStreams | null;
   aborted: boolean;
   opToken: number;
+  firefoxBackupBusy: boolean;
+  firefoxBackupAction: FirefoxBackupAction | null;
+  firefoxBackupLastResult: string | null;
+  firefoxBackupLastAt: string | null;
+  firefoxBackupError: string | null;
+  firefoxBackupOutput: string[];
 }
 
 const runtime: RuntimeState = {
@@ -95,6 +129,12 @@ const runtime: RuntimeState = {
   proc: null,
   aborted: false,
   opToken: 0,
+  firefoxBackupBusy: false,
+  firefoxBackupAction: null,
+  firefoxBackupLastResult: null,
+  firefoxBackupLastAt: null,
+  firefoxBackupError: null,
+  firefoxBackupOutput: [],
 };
 
 const listeners = new Set<(event: string, payload: unknown) => void>();
@@ -181,7 +221,277 @@ export function getKasmvncState(): KasmvncState {
     firefoxVersion: effectiveFirefox,
     error: runtime.error,
     logs: runtime.logs.slice(-80),
+    firefoxBackup: getFirefoxBackupState(),
   };
+}
+
+// ---------------------------------------------------------------------------
+// Firefox profile backup / restore / repo sync (adapted from
+// bangsawan02/kasmvnc: scripts/backup-firefox.sh, restore-firefox.sh,
+// sync-repo.sh). The shell scripts are the source of truth and run on the
+// HOST: the live profile is read from the FreeRoot rootfs
+// ($FREEROOT_DIR/root/.mozilla/firefox or .config/mozilla/firefox, matching
+// the in-VM HOME=/root), the archive is firefox-profile.tar.gz at the
+// project root, and push/fetch use GH_TOKEN from the server environment
+// (never persisted). The archive contains saved passwords/cookies, so the
+// GitHub repo it is pushed to must stay private.
+// ---------------------------------------------------------------------------
+
+function firefoxProfileCandidates(): string[] {
+  const envDir = (process.env.FIREFOX_PROFILE_DIR || '').trim();
+  const home = process.env.HOME || '/root';
+  const candidates = [
+    ...(envDir ? [envDir] : []),
+    path.join(FREEROOT_DIR, 'root', '.config', 'mozilla', 'firefox'),
+    path.join(FREEROOT_DIR, 'root', '.mozilla', 'firefox'),
+    path.join(home, '.config', 'mozilla', 'firefox'),
+    path.join(home, '.mozilla', 'firefox'),
+    '/root/.config/mozilla/firefox',
+    '/root/.mozilla/firefox',
+  ];
+  return [...new Set(candidates)];
+}
+
+function detectLiveFirefoxProfileDir(): string {
+  for (const candidate of firefoxProfileCandidates()) {
+    try {
+      if (fs.statSync(path.join(candidate, 'profiles.ini')).size > 0) return candidate;
+    } catch {
+      // try next candidate
+    }
+  }
+  const envDir = (process.env.FIREFOX_PROFILE_DIR || '').trim();
+  return envDir || path.join(FREEROOT_DIR, 'root', '.mozilla', 'firefox');
+}
+
+function liveProfileDisplayPath(hostPath: string): string {
+  if (hostPath === FREEROOT_DIR || hostPath.startsWith(`${FREEROOT_DIR}${path.sep}`)) {
+    return `/${path.relative(FREEROOT_DIR, hostPath).split(path.sep).join('/')}`;
+  }
+  return hostPath;
+}
+
+export function getFirefoxBackupState(): FirefoxBackupState {
+  let archiveExists = false;
+  let archiveBytes = 0;
+  let archiveUpdatedAt: string | null = null;
+  try {
+    const stat = fs.statSync(FIREFOX_BACKUP_FILE);
+    archiveExists = stat.size > 0;
+    archiveBytes = stat.size;
+    archiveUpdatedAt = stat.mtime.toISOString();
+  } catch {
+    // no archive yet
+  }
+  const liveDir = detectLiveFirefoxProfileDir();
+  let liveProfileExists = false;
+  try {
+    liveProfileExists = fs.statSync(path.join(liveDir, 'profiles.ini')).size > 0;
+  } catch {
+    // no live profile yet
+  }
+  return {
+    archiveExists,
+    archiveBytes,
+    archiveUpdatedAt,
+    liveProfileExists,
+    liveProfileDir: liveProfileDisplayPath(liveDir),
+    repoIsGit: fs.existsSync(path.join(HOST_ROOT_DIR, '.git')),
+    hasGhToken: Boolean(process.env.GH_TOKEN || process.env.GITHUB_TOKEN),
+    busy: runtime.firefoxBackupBusy,
+    action: runtime.firefoxBackupAction,
+    lastResult: runtime.firefoxBackupLastResult,
+    lastBackupAt: runtime.firefoxBackupLastAt,
+    error: runtime.firefoxBackupError,
+    output: runtime.firefoxBackupOutput.slice(-8),
+  };
+}
+
+function assertFirefoxBackupIdle(): void {
+  if (runtime.installing) {
+    throw new Error('Tunggu instalasi KasmVNC selesai terlebih dahulu.');
+  }
+  if (runtime.firefoxBackupBusy) {
+    throw new Error('Backup/restore/sync Firefox sebelumnya masih berjalan.');
+  }
+}
+
+function runHostScript(
+  scriptName: string,
+  args: string[],
+  extraEnv: Record<string, string>,
+  label: string,
+  timeoutMs: number,
+): Promise<number> {
+  const scriptPath = path.join(HOST_ROOT_DIR, 'scripts', scriptName);
+  runtime.firefoxBackupOutput = [];
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (code: number) => {
+      if (settled) return;
+      settled = true;
+      resolve(code);
+    };
+    let proc: ReturnType<typeof spawn>;
+    try {
+      proc = spawn('sh', [scriptPath, ...args], {
+        cwd: HOST_ROOT_DIR,
+        env: { ...process.env, ...extraEnv },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      pushLog('system', `[${label}] gagal menjalankan ${scriptName}: ${err instanceof Error ? err.message : String(err)}`);
+      finish(1);
+      return;
+    }
+    const timer = setTimeout(() => {
+      pushLog('system', `[${label}] timeout setelah ${Math.round(timeoutMs / 1000)} detik, proses dihentikan.`);
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      finish(124);
+    }, timeoutMs);
+    timer.unref?.();
+    const onData = (d: Buffer) => {
+      for (const line of d.toString('utf8').split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        runtime.firefoxBackupOutput.push(trimmed);
+        if (runtime.firefoxBackupOutput.length > 40) {
+          runtime.firefoxBackupOutput.splice(0, runtime.firefoxBackupOutput.length - 40);
+        }
+        pushLog('system', `[${label}] ${trimmed}`);
+      }
+      emitState();
+    };
+    proc.stdout?.on('data', onData);
+    proc.stderr?.on('data', onData);
+    proc.on('error', (err) => {
+      clearTimeout(timer);
+      pushLog('system', `[${label}] ${err.message}`);
+      finish(1);
+    });
+    proc.on('close', (code) => {
+      clearTimeout(timer);
+      finish(code ?? 0);
+    });
+  });
+}
+
+function beginFirefoxBackupAction(action: FirefoxBackupAction): void {
+  runtime.firefoxBackupBusy = true;
+  runtime.firefoxBackupAction = action;
+  runtime.firefoxBackupError = null;
+  runtime.firefoxBackupLastResult = null;
+  runtime.firefoxBackupOutput = [];
+  emitState();
+}
+
+function endFirefoxBackupAction(ok: boolean, result: string): void {
+  runtime.firefoxBackupBusy = false;
+  runtime.firefoxBackupAction = null;
+  if (ok) {
+    runtime.firefoxBackupLastResult = result;
+    runtime.firefoxBackupError = null;
+  } else {
+    runtime.firefoxBackupError = result;
+    runtime.firefoxBackupLastResult = null;
+  }
+  emitState();
+}
+
+export function startFirefoxBackup(opts?: { push?: boolean }): KasmvncState {
+  assertFirefoxBackupIdle();
+  const liveDir = detectLiveFirefoxProfileDir();
+  let liveProfileExists = false;
+  try {
+    liveProfileExists = fs.statSync(path.join(liveDir, 'profiles.ini')).size > 0;
+  } catch {
+    // handled below
+  }
+  if (!liveProfileExists) {
+    throw new Error('Profil Firefox belum ada. Jalankan Firefox di desktop sekali, lalu coba lagi.');
+  }
+  const push = opts?.push !== false;
+  beginFirefoxBackupAction('backup');
+  pushLog('system', `Backup profil Firefox dimulai (${push ? 'backup + commit + push' : 'backup lokal saja'})...`);
+  emitState();
+  void (async () => {
+    const code = await runHostScript(
+      'backup-firefox.sh',
+      push ? [] : ['--backup-only'],
+      { FREEROOT_DIR, FIREFOX_PROFILE_DIR: liveDir },
+      'backup-firefox',
+      600_000,
+    );
+    if (code === 0) {
+      runtime.firefoxBackupLastAt = new Date().toISOString();
+      endFirefoxBackupAction(
+        true,
+        push
+          ? 'Backup Firefox selesai (arsip diperbarui, di-commit & dipush; bila repo bukan git checkout, arsip hanya tersimpan lokal).'
+          : 'Backup Firefox lokal selesai (tanpa commit/push).',
+      );
+    } else {
+      endFirefoxBackupAction(false, `Backup Firefox gagal (kode keluar ${code}). Lihat output terakhir di panel Firefox.`);
+    }
+  })();
+  return getKasmvncState();
+}
+
+export async function restoreFirefoxProfile(opts?: { force?: boolean }): Promise<KasmvncState> {
+  assertFirefoxBackupIdle();
+  if (runtime.serverStatus === 'running' || runtime.serverStatus === 'starting') {
+    throw new Error('Hentikan Desktop (KasmVNC) terlebih dahulu sebelum memulihkan profil Firefox.');
+  }
+  if (!fs.existsSync(FIREFOX_BACKUP_FILE)) {
+    throw new Error('Belum ada arsip backup (firefox-profile.tar.gz). Buat backup terlebih dahulu.');
+  }
+  const force = Boolean(opts?.force);
+  const liveDir = detectLiveFirefoxProfileDir();
+  beginFirefoxBackupAction('restore');
+  pushLog('system', `Restore profil Firefox${force ? ' (PAKSA, profil lama dipindah ke *.pre-restore-*)' : ''}...`);
+  emitState();
+  const code = await runHostScript(
+    'restore-firefox.sh',
+    force ? ['--force'] : [],
+    {
+      FREEROOT_DIR,
+      FIREFOX_PROFILE_DIR: liveDir,
+      ...(force ? { FIREFOX_RESTORE_FORCE: '1' } : {}),
+    },
+    'restore-firefox',
+    180_000,
+  );
+  if (code === 0) {
+    endFirefoxBackupAction(
+      true,
+      force
+        ? 'Profil Firefox dipaksa pulih dari arsip; profil sebelumnya dipindah ke *.pre-restore-<timestamp>.'
+        : 'Restore selesai. Profil aktif yang sudah valid selalu dipertahankan (mode biasa).',
+    );
+  } else {
+    endFirefoxBackupAction(false, `Restore Firefox gagal (kode keluar ${code}).`);
+  }
+  return getKasmvncState();
+}
+
+export function startSyncRepo(): KasmvncState {
+  assertFirefoxBackupIdle();
+  beginFirefoxBackupAction('sync');
+  pushLog('system', 'Sync repo dimulai (fetch upstream -> reset --hard -> clean -fd; butuh git checkout + upstream)...');
+  emitState();
+  void (async () => {
+    const code = await runHostScript('sync-repo.sh', [], { FREEROOT_DIR }, 'sync-repo', 300_000);
+    if (code === 0) {
+      endFirefoxBackupAction(true, 'Sync repo selesai (bila bukan git checkout / tanpa upstream, script melewati dengan aman).');
+    } else {
+      endFirefoxBackupAction(false, `Sync repo gagal (kode keluar ${code}).`);
+    }
+  })();
+  return getKasmvncState();
 }
 
 function emitState(): void {
@@ -842,6 +1152,18 @@ export async function stopKasmvncServer(): Promise<KasmvncState> {
   runtime.error = null;
   pushLog('system', 'KasmVNC dihentikan.');
   emitState();
+
+  // Automatic local Firefox profile backup after the desktop stops
+  // (adapted from the kasmvnc bridge's shutdown backup; push is left to
+  // the manual Backup button so Stop stays fast). Disable with
+  // FIREFOX_BACKUP=0.
+  if (process.env.FIREFOX_BACKUP !== '0' && !runtime.firefoxBackupBusy && isKasmvncInstalled()) {
+    try {
+      startFirefoxBackup({ push: false });
+    } catch {
+      // no live profile yet etc. — stopping must not fail because of this
+    }
+  }
   return getKasmvncState();
 }
 

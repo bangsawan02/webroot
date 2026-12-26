@@ -128,6 +128,24 @@ export interface KasmvncLog {
   line: string;
 }
 
+export type FirefoxBackupAction = 'backup' | 'restore' | 'sync';
+
+export interface FirefoxBackupState {
+  archiveExists: boolean;
+  archiveBytes: number;
+  archiveUpdatedAt: string | null;
+  liveProfileExists: boolean;
+  liveProfileDir: string;
+  repoIsGit: boolean;
+  hasGhToken: boolean;
+  busy: boolean;
+  action: FirefoxBackupAction | null;
+  lastResult: string | null;
+  lastBackupAt: string | null;
+  error: string | null;
+  output: string[];
+}
+
 export interface KasmvncState {
   installed: boolean;
   installing: boolean;
@@ -145,6 +163,7 @@ export interface KasmvncState {
   firefoxVersion: string | null;
   error: string | null;
   logs: KasmvncLog[];
+  firefoxBackup?: FirefoxBackupState;
 }
 
 export interface VmStatus {

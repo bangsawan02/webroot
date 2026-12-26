@@ -60,9 +60,12 @@ import {
   refreshKasmvncRuntimeStatus,
   removeKasmvnc,
   resetKasmvncPassword,
+  restoreFirefoxProfile,
   setKasmvncProxyAuth,
+  startFirefoxBackup,
   startKasmvncInstall,
   startKasmvncServer,
+  startSyncRepo,
   stopKasmvncServer,
 } from './server/kasmvnc.ts';
 
@@ -641,6 +644,37 @@ async function startServer() {
       res.json({ ok: true, kasmvnc: result.kasmvnc, kasmPass: result.kasmPass });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update KasmVNC password' });
+    }
+  });
+
+  // Firefox profile backup / restore / repo sync (scripts/*.sh on the host;
+  // archive firefox-profile.tar.gz at the project root — repo must be private)
+  app.post('/api/vm/kasmvnc/firefox-backup', async (req, res) => {
+    try {
+      const push = req.body?.push !== false;
+      const kasmState = startFirefoxBackup({ push });
+      res.status(202).json({ ok: true, kasmvnc: kasmState });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to back up Firefox profile' });
+    }
+  });
+
+  app.post('/api/vm/kasmvnc/firefox-restore', async (req, res) => {
+    try {
+      const force = Boolean(req.body?.force);
+      const kasmState = await restoreFirefoxProfile({ force });
+      res.json({ ok: true, kasmvnc: kasmState });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to restore Firefox profile' });
+    }
+  });
+
+  app.post('/api/vm/kasmvnc/sync-repo', async (_req, res) => {
+    try {
+      const kasmState = startSyncRepo();
+      res.status(202).json({ ok: true, kasmvnc: kasmState });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to sync repo' });
     }
   });
 
