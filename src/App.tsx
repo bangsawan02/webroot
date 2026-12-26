@@ -43,6 +43,7 @@ import {
   type DistroId,
   type EnginePreference,
   type KasmvncState,
+  type OpencodeDbBackupState,
   type OpencodeServerState,
   type OpencodeState,
   type TermThemeId,
@@ -256,6 +257,9 @@ export default function App() {
           setStatus((prev) => (prev ? { ...prev, opencodeServer: msg.payload as OpencodeServerState } : prev));
         } else if (type === 'kasmvnc:state' && msg.payload) {
           setStatus((prev) => (prev ? { ...prev, kasmvnc: msg.payload as KasmvncState } : prev));
+        } else if (type === 'opencode-db:state' && msg.payload) {
+          const db = msg.payload as OpencodeDbBackupState;
+          setStatus((prev) => (prev?.opencode ? { ...prev, opencode: { ...prev.opencode, dbBackup: db } } : prev));
         } else if (type === 'git-on-demand:state' && msg.payload) {
           setStatus((prev) => (prev ? { ...prev, gitOnDemand: msg.payload as VmStatus['gitOnDemand'] } : prev));
         } else if (type === 'vm:ready') {
@@ -421,6 +425,44 @@ export default function App() {
 
   const handleCancelOpencode = async () => {
     await fetch('/api/vm/opencode/cancel', { method: 'POST' });
+  };
+
+  const handleBackupOpencodeDb = async () => {
+    setActionError(null);
+    try {
+      const res = await fetch('/api/vm/opencode/db-backup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ push: true }),
+      });
+      const data = (await res.json()) as { opencodeDb?: OpencodeDbBackupState; error?: string };
+      if (!res.ok) throw new Error(data.error || 'Gagal memulai backup DB OpenCode.');
+      if (data.opencodeDb) {
+        setStatus((prev) => (prev?.opencode ? { ...prev, opencode: { ...prev.opencode, dbBackup: data.opencodeDb } } : prev));
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Gagal memulai backup DB OpenCode.');
+    }
+  };
+
+  const handleRestoreOpencodeDb = async () => {
+    if (!window.confirm('Pulihkan DB OpenCode dari arsip opencode.db.bak? Serve harus berhenti; DB live yang sudah valid dipertahankan.')) {
+      return;
+    }
+    setActionError(null);
+    setOpencodeServerBusy(true);
+    try {
+      const res = await fetch('/api/vm/opencode/db-restore', { method: 'POST' });
+      const data = (await res.json()) as { opencodeDb?: OpencodeDbBackupState; error?: string };
+      if (!res.ok) throw new Error(data.error || 'Gagal memulihkan DB OpenCode.');
+      if (data.opencodeDb) {
+        setStatus((prev) => (prev?.opencode ? { ...prev, opencode: { ...prev.opencode, dbBackup: data.opencodeDb } } : prev));
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Gagal memulihkan DB OpenCode.');
+    } finally {
+      setOpencodeServerBusy(false);
+    }
   };
 
   const handleRemoveOpencode = async () => {
@@ -1711,6 +1753,8 @@ export default function App() {
                 onStartServer={(scope) => void handleStartOpencodeServer(scope)}
                 onStopServer={() => void handleStopOpencodeServer()}
                 onRestartServer={(scope) => void handleRestartOpencodeServer(scope)}
+                onDbBackup={() => void handleBackupOpencodeDb()}
+                onDbRestore={() => void handleRestoreOpencodeDb()}
                 onSwitchToTerminal={() => setViewMode('terminal')}
               />
 

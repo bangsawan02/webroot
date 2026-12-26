@@ -51,6 +51,12 @@ import {
   stopOpencodeServer,
 } from './server/opencode-server.ts';
 import {
+  getOpencodeDbState,
+  onOpencodeDbEvent,
+  restoreOpencodeDb,
+  startOpencodeDbBackup,
+} from './server/opencode-db.ts';
+import {
   buildInstallScript as buildKasmvncInstallScript,
   cancelKasmvncInstall,
   getKasmvncState,
@@ -465,7 +471,17 @@ async function autoProvisionVm(reason: string): Promise<void> {
   if (autoProvisionRunning || !isVmInstalled()) return;
   autoProvisionRunning = true;
   try {
-    console.log(`[auto-provision] mulai (${reason}): apt update + apt-utils git python3, lalu KasmVNC/XFCE/Firefox bila belum terpasang`);
+    console.log(`[auto-provision] mulai (${reason}): restore DB, apt update + apt-utils git python3, lalu KasmVNC/XFCE/Firefox bila belum terpasang`);
+    // 0) Restore DB OpenCode dari arsip repo. Penting setelah hard
+    // restart + VM baru di-extract: prestart saja tidak cukup karena
+    // instalasi VM menghapus rootfs — restore di sini terjadi setelah
+    // extract selesai. DB live yang valid selalu dipertahankan oleh
+    // script, jadi ini aman di soft restart juga.
+    try {
+      await restoreOpencodeDb({ serveRunning: false });
+    } catch (err) {
+      console.error('[auto-provision] tahap restore DB gagal:', err instanceof Error ? err.message : String(err));
+    }
     if (getGitOnDemandState().busy) {
       await waitUntil(() => !getGitOnDemandState().busy, 20 * 60 * 1000);
     }
@@ -744,6 +760,30 @@ async function startServer() {
       res.json({ ok: true, opencodeServer: serverState });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to stop OpenCode server' });
+    }
+  });
+
+  // OpenCode session DB backup / restore (scripts/backup-db.sh +
+  // restore-db.sh; arsip opencode.db.bak di root repo)
+  app.post('/api/vm/opencode/db-backup', async (req, res) => {
+    try {
+      const push = req.body?.push !== false;
+      const dbState = startOpencodeDbBackup({ push });
+      res.status(202).json({ ok: true, opencodeDb: dbState });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to back up OpenCode DB' });
+    }
+  });
+
+  app.post('/api/vm/opencode/db-restore', async (_req, res) => {
+    try {
+      const serverNow = getOpencodeServerState();
+      const dbState = await restoreOpencodeDb({
+        serveRunning: serverNow.status === 'running' || serverNow.status === 'starting',
+      });
+      res.json({ ok: true, opencodeDb: dbState });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to restore OpenCode DB' });
     }
   });
 
@@ -1041,6 +1081,10 @@ async function startServer() {
     broadcastJson(allClients, { type: event, payload });
   });
 
+  onOpencodeDbEvent((event, payload) => {
+    broadcastJson(allClients, { type: event, payload });
+  });
+
   onKasmvncEvent((event, payload) => {
     broadcastJson(allClients, { type: event, payload });
   });
@@ -1193,11 +1237,24 @@ async function startServer() {
   }
 
   const shutdown = () => {
-    void stopOpencodeServer();
-    void stopKasmvncServer();
-    killAllSessions();
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 2000).unref();
+    void (async () => {
+      try {
+        await stopOpencodeServer();
+      } catch {
+        // ignore — shutdown harus tetap lanjut
+      }
+      // stopOpencodeServer memicu backup DB (commit+push); beri
+      // kesempatan selesai (best effort) sebelum proses keluar.
+      try {
+        await waitUntil(() => !getOpencodeDbState().busy, 30 * 1000);
+      } catch {
+        // ignore
+      }
+      void stopKasmvncServer();
+      killAllSessions();
+      server.close(() => process.exit(0));
+      setTimeout(() => process.exit(0), 5000).unref();
+    })();
   };
   process.on('SIGTERM', shutdown);
   process.on('SIGINT', shutdown);
@@ -1207,6 +1264,22 @@ async function startServer() {
     // VM yang sudah terpasang dari sesi sebelumnya: lengkapi yang
     // belum ada (apt-utils/git/python3, lalu desktop) otomatis.
     void autoProvisionVm('server-start').catch(() => { /* sudah dilog di dalam */ });
+
+    // Backup DB OpenCode berkala selama serve aktif (online SQLite
+    // backup + push bila berubah). OPENCODE_DB_BACKUP=0 mematikan,
+    // OPENCODE_DB_BACKUP_INTERVAL=<detik> mengganti interval (900).
+    const dbIntervalSecs = Number.parseInt(process.env.OPENCODE_DB_BACKUP_INTERVAL || '900', 10);
+    if (process.env.OPENCODE_DB_BACKUP !== '0' && Number.isFinite(dbIntervalSecs) && dbIntervalSecs > 0) {
+      const timer = setInterval(() => {
+        if (getOpencodeServerState().status !== 'running' || getOpencodeDbState().busy) return;
+        try {
+          startOpencodeDbBackup({ push: true });
+        } catch {
+          // ignore — percobaan berikutnya akan mencoba lagi
+        }
+      }, dbIntervalSecs * 1000);
+      timer.unref?.();
+    }
   });
 }
 

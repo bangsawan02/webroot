@@ -8,6 +8,7 @@ import type { Duplex } from 'node:stream';
 import type { Request, Response } from 'express';
 import { buildShellCommand, FREEROOT_DIR, isVmInstalled } from './freeroot.ts';
 import { getOpencodeStatus } from './opencode.ts';
+import { startOpencodeDbBackup } from './opencode-db.ts';
 
 export const OPENCODE_UI_MOUNT = '/opencode-ui';
 export const OPENCODE_SERVE_HOST = '127.0.0.1';
@@ -215,6 +216,16 @@ export async function stopOpencodeServer(): Promise<OpencodeServerState> {
   runtime.stopping = false;
   pushLog('system', 'Server opencode serve dihentikan.');
   emitState();
+
+  // Backup DB otomatis saat serve berhenti (online SQLite backup ke
+  // opencode.db.bak + commit/push bila berubah). Interval berkala
+  // ditangani server.ts. Kegagalan di sini tidak boleh menggagalkan
+  // stop — backup berikutnya (manual/interval) akan mencoba lagi.
+  try {
+    startOpencodeDbBackup({ push: true });
+  } catch {
+    // busy / VM belum siap — diam saja, stop tetap berhasil
+  }
   return getOpencodeServerState();
 }
 

@@ -76,6 +76,19 @@ export interface SessionInfo {
   clients: number;
 }
 
+export interface OpencodeDbBackupState {
+  archiveExists: boolean;
+  archiveBytes: number;
+  archiveUpdatedAt: string | null;
+  liveDbPath: string;
+  busy: boolean;
+  action: 'backup' | 'restore' | null;
+  lastResult: string | null;
+  lastBackupAt: string | null;
+  error: string | null;
+  output: string[];
+}
+
 export interface OpencodeState {
   installed: boolean;
   installing: boolean;
@@ -89,6 +102,7 @@ export interface OpencodeState {
   assetName: string | null;
   error: string | null;
   repoUrl: string;
+  dbBackup?: OpencodeDbBackupState;
 }
 
 export interface OpencodeServerLog {

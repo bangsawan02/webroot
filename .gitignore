@@ -11,3 +11,9 @@ coverage/
 # scripts/backup-firefox.sh — this repo is private. Never make it public
 # or share the archive. Only its transient temp files stay ignored.
 firefox-profile.tar.gz.tmp.*
+# OpenCode session DB backup (opencode.db.bak at repo root) contains all
+# chat sessions and IS tracked by scripts/backup-db.sh — same warning:
+# this repo must stay private. Only transient temp files stay ignored.
+opencode.db.bak.tmp.*
+opencode.db.bak-shm
+opencode.db.bak-wal

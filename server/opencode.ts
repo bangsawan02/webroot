@@ -5,6 +5,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import { FREEROOT_DIR, getArchPair, isVmInstalled } from './freeroot.ts';
+import { getOpencodeDbState, type OpencodeDbBackupState } from './opencode-db.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -36,6 +37,7 @@ export interface OpencodeState {
   assetName: string | null;
   error: string | null;
   repoUrl: string;
+  dbBackup: OpencodeDbBackupState;
 }
 
 const state = {
@@ -133,6 +135,7 @@ export function getOpencodeStatus(): OpencodeState {
     assetName: meta?.assetName || null,
     error: state.error,
     repoUrl: OPENCODE_REPO_URL,
+    dbBackup: getOpencodeDbState(),
   };
 }
 

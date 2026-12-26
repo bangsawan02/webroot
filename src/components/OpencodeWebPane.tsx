@@ -1,4 +1,5 @@
 import {
+  Database,
   Download,
   ExternalLink,
   Loader2,
@@ -21,6 +22,8 @@ interface OpencodeWebPaneProps {
   onStartServer: (scope?: 'host' | 'vm') => void;
   onStopServer: () => void;
   onRestartServer: (scope?: 'host' | 'vm') => void;
+  onDbBackup: () => void;
+  onDbRestore: () => void;
   onSwitchToTerminal: () => void;
 }
 
@@ -34,6 +37,8 @@ export function OpencodeWebPane({
   onStartServer,
   onStopServer,
   onRestartServer,
+  onDbBackup,
+  onDbRestore,
   onSwitchToTerminal,
 }: OpencodeWebPaneProps) {
   const [frameKey, setFrameKey] = useState(0);
@@ -42,6 +47,8 @@ export function OpencodeWebPane({
   const currentScope: 'host' | 'vm' = serverState?.scope || 'host';
   const mountPath = serverState?.mountPath || '/opencode-ui/';
   const logs = serverState?.logs || [];
+  const dbBackup = opencode?.dbBackup;
+  const dbBusy = Boolean(dbBackup?.busy);
 
   return (
     <div
@@ -160,6 +167,43 @@ export function OpencodeWebPane({
           )}
         </div>
       </div>
+
+      {/* DB session backup / restore bar */}
+      {installed && (
+        <div className="shrink-0 px-3 py-2 border-b border-slate-800/80 bg-[#0D1219] flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs">
+          <span className="inline-flex items-center gap-1.5 text-slate-300 min-w-0">
+            <Database className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            <span className="truncate">
+              DB: {dbBackup?.archiveExists ? `${formatBytes(dbBackup.archiveBytes || 0)}${dbBackup.archiveUpdatedAt ? ` · ${new Date(dbBackup.archiveUpdatedAt).toLocaleString()}` : ''}` : 'belum ada arsip'}
+              {dbBackup?.liveDbPath ? ` · live ${dbBackup.liveDbPath}` : ''}
+            </span>
+          </span>
+          {dbBusy && <span className="text-amber-400">Backup/restore berjalan...</span>}
+          {!dbBusy && dbBackup?.error && <span className="text-red-400">{dbBackup.error}</span>}
+          {!dbBusy && dbBackup?.lastResult && <span className="text-emerald-400">{dbBackup.lastResult}</span>}
+          <span className="flex items-center gap-1.5 ml-auto shrink-0">
+            <button
+              type="button"
+              disabled={busy || dbBusy}
+              onClick={onDbBackup}
+              title="Backup online DB sesi OpenCode ke opencode.db.bak, commit + push"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-medium transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Database className="w-3 h-3" />
+              Backup DB
+            </button>
+            <button
+              type="button"
+              disabled={busy || dbBusy || serverStatus === 'running' || serverStatus === 'starting'}
+              onClick={onDbRestore}
+              title={serverStatus === 'running' || serverStatus === 'starting' ? 'Hentikan serve terlebih dahulu' : 'Pulihkan DB dari arsip opencode.db.bak'}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-700 hover:bg-slate-800 disabled:opacity-50 text-slate-200 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              Restore DB
+            </button>
+          </span>
+        </div>
+      )}
 
       {/* Main Content Area */}
       <div className="flex-1 min-h-0 relative overflow-hidden">
