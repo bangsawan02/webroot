@@ -457,6 +457,7 @@ async function waitUntil(predicate: () => boolean, timeoutMs: number): Promise<b
 // Pasca-publish otomatis, tanpa klik: setelah VM selesai dipasang
 // (tarball ubuntu-base selesai di-extract, event 'vm:ready') atau
 // saat server start dengan VM yang sudah ada, jalankan sekuensial:
+//   0. restore DB OpenCode + profil Firefox dari arsip repo
 //   1. apt-get update + apt-utils, git, python3 (on-demand di VM)
 //   2. KasmVNC + XFCE + Firefox, bila desktop belum terpasang
 // Sekuensial agar tidak tabrakan apt lock antar-installer (tahap 1
@@ -481,6 +482,17 @@ async function autoProvisionVm(reason: string): Promise<void> {
       await restoreOpencodeDb({ serveRunning: false });
     } catch (err) {
       console.error('[auto-provision] tahap restore DB gagal:', err instanceof Error ? err.message : String(err));
+    }
+    // 0.5) Restore profil Firefox dari arsip repo — alasan yang sama:
+    // restore di prestart terjadi SEBELUM VM dipasang dan hasilnya
+    // terhapus oleh instalasi VM (rm -rf rootfs). Di sini rootfs
+    // sudah ter-extract dan desktop belum jalan, jadi profil lama
+    // mendarat utuh sebelum Firefox pertama kali dibuka. Profil
+    // live yang sudah valid selalu dipertahankan oleh script.
+    try {
+      await restoreFirefoxProfile({ force: false });
+    } catch (err) {
+      console.error('[auto-provision] tahap restore Firefox gagal:', err instanceof Error ? err.message : String(err));
     }
     if (getGitOnDemandState().busy) {
       await waitUntil(() => !getGitOnDemandState().busy, 20 * 60 * 1000);

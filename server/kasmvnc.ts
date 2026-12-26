@@ -261,7 +261,11 @@ function detectLiveFirefoxProfileDir(): string {
     }
   }
   const envDir = (process.env.FIREFOX_PROFILE_DIR || '').trim();
-  return envDir || path.join(FREEROOT_DIR, 'root', '.mozilla', 'firefox');
+  // Fallback target sama dengan lokasi profil yang benar-benar
+  // dipakai Firefox resmi di VM ini (.config/mozilla/firefox —
+  // terverifikasi dari profil live yang dibuat Firefox 162 di VM),
+  // supaya restore ke rootfs kosong mendarat di tempat yang dibaca.
+  return envDir || path.join(FREEROOT_DIR, 'root', '.config', 'mozilla', 'firefox');
 }
 
 function liveProfileDisplayPath(hostPath: string): string {

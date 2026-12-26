@@ -17,3 +17,5 @@ firefox-profile.tar.gz.tmp.*
 opencode.db.bak.tmp.*
 opencode.db.bak-shm
 opencode.db.bak-wal
+opencode.db.bak-shm
+opencode.db.bak-wal

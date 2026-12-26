@@ -11,10 +11,16 @@
 #
 # Adapted from bangsawan02/kasmvnc (scripts/restore-firefox.sh) for
 # this Freeroot applet: Firefox runs inside the FreeRoot VM, so the
-# single restore target is $FREEROOT_DIR/root/.mozilla/firefox
-# (official Mozilla build) unless a valid live profile already exists
-# under .config/mozilla/firefox (or an explicit FIREFOX_PROFILE_DIR).
-# The applet server sets FIREFOX_PROFILE_DIR explicitly.
+# restore target is the VM's $FREEROOT_DIR/root/.config/mozilla/firefox
+# (the location the official Mozilla build in this VM actually uses —
+# verified from its live profile; a valid live profile under
+# .mozilla/firefox is still detected and kept, and an explicit
+# FIREFOX_PROFILE_DIR wins). The applet server sets
+# FIREFOX_PROFILE_DIR explicitly and re-runs this script right after
+# the VM tarball is extracted (autoProvisionVm step 0.5 in server.ts):
+# a prestart-only restore would be wiped by the VM install, which
+# deletes the whole rootfs. When no VM rootfs is installed yet, the
+# VM target is skipped here instead of creating a stray skeleton.
 #
 # Usage:
 #   sh scripts/restore-firefox.sh            keep a valid live profile
@@ -101,9 +107,9 @@ if [ -n "${FIREFOX_PROFILE_DIR:-}" ]; then
   restore_one "firefox" "$bak" "$FIREFOX_PROFILE_DIR"
 else
   # Single target: an already-valid live profile wins wherever it is;
-  # otherwise the official-build location inside the FreeRoot VM
-  # ($FREEROOT_DIR/root/.mozilla/firefox). Host HOMEs are fallbacks for
-  # standalone use outside the applet.
+  # otherwise the location Firefox actually uses inside the FreeRoot
+  # VM ($FREEROOT_DIR/root/.config/mozilla/firefox). Host HOMEs are
+  # fallbacks for standalone use outside the applet.
   freeroot_dir="${FREEROOT_DIR:-/tmp/freeroot-vm}"
   target=""
   seen=""
@@ -118,7 +124,15 @@ else
     seen="$seen $live"
     if profile_valid "$live"; then target="$live"; break; fi
   done
-  [ -z "$target" ] && target="$freeroot_dir/root/.mozilla/firefox"
+  [ -z "$target" ] && target="$freeroot_dir/root/.config/mozilla/firefox"
+  case "$target" in
+    "$freeroot_dir"/*)
+      if [ ! -s "$freeroot_dir/bin/sh" ]; then
+        echo "[restore-firefox] vm: rootfs VM belum terpasang di $freeroot_dir, restore dilewati (server menjalankan lagi setelah instalasi VM)"
+        exit 0
+      fi
+      ;;
+  esac
   restore_one "firefox" "$bak" "$target"
 fi
 
