@@ -1,0 +1,826 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import dotenv from 'dotenv';
+import express from 'express';
+import { WebSocket, WebSocketServer } from 'ws';
+import {
+  buildShellCommand,
+  cancelVmInstall,
+  deleteVmPath,
+  DISTRO_OPTIONS,
+  FREEROOT_DIR,
+  FREEROOT_REPO_URL,
+  getDiskUsageBytes,
+  getFreerootScript,
+  getHostInfo,
+  getInstallSnapshot,
+  isVmInstalled,
+  listVmDir,
+  mkdirVmDir,
+  onVmEvent,
+  readVmFile,
+  readVmMetadata,
+  resolveVmPath,
+  startVmInstall,
+  switchEngine,
+  uploadVmFile,
+  wipeVmSync,
+  writeVmFile,
+  type DistroId,
+  type EnginePreference,
+} from './server/freeroot.ts';
+import {
+  cancelOpencodeInstall,
+  getOpencodeStatus,
+  onOpencodeEvent,
+  removeOpencode,
+  startOpencodeInstall,
+} from './server/opencode.ts';
+import {
+  getOpencodeServerState,
+  onOpencodeServerEvent,
+  OPENCODE_UI_MOUNT,
+  proxyOpencodeHttp,
+  proxyOpencodeUpgrade,
+  restartOpencodeServer,
+  startOpencodeServer,
+  stopOpencodeServer,
+} from './server/opencode-server.ts';
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number.parseInt(process.env.PORT || '3000', 10);
+const isProduction = process.env.NODE_ENV === 'production' || process.argv.includes('--prod');
+const PTY_BRIDGE_BIN = path.resolve(__dirname, 'server', 'pty_bridge');
+const PTY_BRIDGE_PY = path.resolve(__dirname, 'server', 'pty_bridge.py');
+const MAX_SESSIONS = 6;
+const MAX_SCROLLBACK_BYTES = 64 * 1024;
+const SESSION_ID_RE = /^[a-zA-Z0-9_-]{1,40}$/;
+
+type PtyTransport = 'framed' | 'raw';
+
+interface PtySession {
+  id: string;
+  title: string;
+  createdAt: number;
+  cols: number;
+  rows: number;
+  engine: string;
+  transport: PtyTransport;
+  proc: ChildProcessWithoutNullStreams;
+  clients: Set<WebSocket>;
+  scrollback: string;
+  exited: boolean;
+  exitCode: number | null;
+}
+
+function commandExists(bin: string): boolean {
+  const pathEnv = process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, bin);
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return true;
+    } catch {
+      // continue
+    }
+  }
+  return false;
+}
+
+function resolvePtyLaunch(
+  cols: number,
+  rows: number,
+  command: string[],
+): { file: string; args: string[]; transport: PtyTransport } {
+  // 1. Prefer statically-linked native C PTY bridge (zero Python/glibc dependency on Cloud Run x86_64)
+  if (process.arch === 'x64' && fs.existsSync(PTY_BRIDGE_BIN)) {
+    try {
+      fs.chmodSync(PTY_BRIDGE_BIN, 0o755);
+    } catch {
+      // ignore read-only fs
+    }
+    try {
+      fs.accessSync(PTY_BRIDGE_BIN, fs.constants.X_OK);
+      return {
+        file: PTY_BRIDGE_BIN,
+        args: [String(cols), String(rows), ...command],
+        transport: 'framed',
+      };
+    } catch {
+      // fallback below
+    }
+  }
+
+  // 2. Fallback to Python 3 PTY bridge (supports arm64 and any host with python3)
+  if (fs.existsSync(PTY_BRIDGE_PY) && commandExists('python3')) {
+    return {
+      file: 'python3',
+      args: [PTY_BRIDGE_PY, String(cols), String(rows), ...command],
+      transport: 'framed',
+    };
+  }
+
+  // 3. Fallback to util-linux `script` (preinstalled on Ubuntu Jammy / Debian)
+  if (commandExists('script')) {
+    const quotedCmd = command
+      .map((arg) => `'${arg.replace(/'/g, `'\\''`)}'`)
+      .join(' ');
+    return {
+      file: 'script',
+      args: ['-q', '-e', '-f', '-c', quotedCmd, '/dev/null'],
+      transport: 'raw',
+    };
+  }
+
+  // 4. Last resort: direct shell pipe
+  return {
+    file: command[0],
+    args: command.slice(1),
+    transport: 'raw',
+  };
+}
+
+const sessions = new Map<string, PtySession>();
+
+function appendScrollback(session: PtySession, chunk: string): void {
+  session.scrollback += chunk;
+  if (session.scrollback.length > MAX_SCROLLBACK_BYTES) {
+    session.scrollback = session.scrollback.slice(session.scrollback.length - MAX_SCROLLBACK_BYTES);
+  }
+}
+
+function broadcastJson(wsSet: Iterable<WebSocket>, payload: unknown): void {
+  const raw = JSON.stringify(payload);
+  for (const ws of wsSet) {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(raw);
+    }
+  }
+}
+
+function sendJson(ws: WebSocket, payload: unknown): void {
+  if (ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(payload));
+  }
+}
+
+function createPtySession(sessionId: string, cols = 100, rows = 30, title?: string): PtySession {
+  if (!SESSION_ID_RE.test(sessionId)) {
+    throw new Error('Invalid session ID.');
+  }
+  const existing = sessions.get(sessionId);
+  if (existing && !existing.exited) {
+    return existing;
+  }
+  if (sessions.size >= MAX_SESSIONS && !existing) {
+    throw new Error(`Session limit reached (max ${MAX_SESSIONS} active shells).`);
+  }
+
+  const { command, env, engine } = buildShellCommand();
+  const safeCols = Math.max(10, Math.min(400, Math.round(cols)));
+  const safeRows = Math.max(4, Math.min(200, Math.round(rows)));
+
+  const launch = resolvePtyLaunch(safeCols, safeRows, command);
+  const proc = spawn(launch.file, launch.args, {
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  const session: PtySession = {
+    id: sessionId,
+    title: title || `Shell ${sessions.size + 1}`,
+    createdAt: Date.now(),
+    cols: safeCols,
+    rows: safeRows,
+    engine,
+    transport: launch.transport,
+    proc,
+    clients: new Set<WebSocket>(),
+    scrollback: '',
+    exited: false,
+    exitCode: null,
+  };
+
+  proc.stdout.setEncoding('utf8');
+  proc.stdout.on('data', (chunk: string) => {
+    appendScrollback(session, chunk);
+    broadcastJson(session.clients, {
+      type: 'term:data',
+      sessionId: session.id,
+      data: chunk,
+    });
+  });
+
+  proc.stderr.setEncoding('utf8');
+  proc.stderr.on('data', (chunk: string) => {
+    appendScrollback(session, chunk);
+    broadcastJson(session.clients, {
+      type: 'term:data',
+      sessionId: session.id,
+      data: chunk,
+    });
+  });
+
+  proc.on('close', (code) => {
+    session.exited = true;
+    session.exitCode = code ?? 0;
+    broadcastJson(session.clients, {
+      type: 'term:exit',
+      sessionId: session.id,
+      code: session.exitCode,
+    });
+  });
+
+  proc.on('error', (err) => {
+    const msg = `\r\n[freeroot] Failed to spawn PTY: ${err.message}\r\n`;
+    appendScrollback(session, msg);
+    broadcastJson(session.clients, {
+      type: 'term:data',
+      sessionId: session.id,
+      data: msg,
+    });
+    session.exited = true;
+    session.exitCode = 1;
+  });
+
+  sessions.set(session.id, session);
+  return session;
+}
+
+function sendToPty(session: PtySession, message: Record<string, unknown>): void {
+  if (session.exited || !session.proc.stdin.writable) return;
+  try {
+    const type = String(message.type || '');
+    if (session.transport === 'framed') {
+      if (type === 'data') {
+        const b64 = typeof message.data === 'string' ? message.data : '';
+        if (b64) session.proc.stdin.write(`D ${b64}\n`);
+      } else if (type === 'resize') {
+        const cols = Math.max(10, Math.min(400, Math.round(Number(message.cols) || 80)));
+        const rows = Math.max(4, Math.min(200, Math.round(Number(message.rows) || 24)));
+        session.proc.stdin.write(`R ${cols} ${rows}\n`);
+      } else if (type === 'signal') {
+        const sig = String(message.sig || 'SIGINT').toUpperCase();
+        session.proc.stdin.write(`S ${sig}\n`);
+      }
+      return;
+    }
+
+    // Raw transport fallback (`script` or direct shell pipe)
+    if (type === 'data') {
+      const b64 = typeof message.data === 'string' ? message.data : '';
+      if (b64) session.proc.stdin.write(Buffer.from(b64, 'base64'));
+    } else if (type === 'signal') {
+      const sig = String(message.sig || 'SIGINT').toUpperCase();
+      if (sig === 'SIGINT') session.proc.stdin.write('\x03');
+      else if (sig === 'SIGQUIT') session.proc.stdin.write('\x1c');
+      else {
+        try {
+          session.proc.kill(sig as NodeJS.Signals);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    // ignore broken pipe
+  }
+}
+
+function killSession(sessionId: string): boolean {
+  const session = sessions.get(sessionId);
+  if (!session) return false;
+  if (!session.exited) {
+    try {
+      session.proc.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+    try {
+      session.proc.stdin.end();
+    } catch {
+      // ignore
+    }
+  }
+  sessions.delete(sessionId);
+  return true;
+}
+
+function killAllSessions(): void {
+  for (const id of [...sessions.keys()]) {
+    killSession(id);
+  }
+}
+
+function listActiveSessions() {
+  return [...sessions.values()].map((s) => ({
+    id: s.id,
+    title: s.title,
+    createdAt: s.createdAt,
+    cols: s.cols,
+    rows: s.rows,
+    engine: s.engine,
+    exited: s.exited,
+    exitCode: s.exitCode,
+    clients: s.clients.size,
+  }));
+}
+
+async function buildStatusPayload(forceDisk = false) {
+  const host = await getHostInfo();
+  const installed = isVmInstalled();
+  const meta = readVmMetadata();
+  const diskUsageBytes = installed ? await getDiskUsageBytes(forceDisk) : 0;
+  return {
+    installed,
+    rootfsDir: FREEROOT_DIR,
+    repoUrl: FREEROOT_REPO_URL,
+    meta,
+    install: getInstallSnapshot(),
+    host,
+    diskUsageBytes,
+    distros: DISTRO_OPTIONS.map((d) => ({
+      id: d.id,
+      label: d.label,
+      codename: d.codename,
+      version: d.version,
+      source: d.source,
+      approxDownloadMb: d.approxDownloadMb,
+      recommended: Boolean(d.recommended),
+      bundled: Boolean(d.bundled),
+    })),
+    opencode: getOpencodeStatus(),
+    opencodeServer: getOpencodeServerState(),
+    sessions: listActiveSessions(),
+  };
+}
+
+function isSameOrigin(req: http.IncomingMessage): boolean {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    const originHost = new URL(origin).host;
+    const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
+    const requestHost = forwardedHost || String(req.headers.host || '');
+    return originHost === requestHost;
+  } catch {
+    return false;
+  }
+}
+
+async function startServer() {
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', true);
+
+  // Mount OpenCode default WebUI reverse proxy BEFORE body parsers so POST/PUT/SSE stream untouched.
+  app.use((req, res, next) => {
+    const qIndex = req.url.indexOf('?');
+    const pathname = qIndex >= 0 ? req.url.slice(0, qIndex) : req.url;
+    const search = qIndex >= 0 ? req.url.slice(qIndex) : '';
+    if (pathname === OPENCODE_UI_MOUNT) {
+      res.redirect(302, `${OPENCODE_UI_MOUNT}/${search}`);
+      return;
+    }
+    next();
+  });
+  app.use(OPENCODE_UI_MOUNT, (req, res) => {
+    proxyOpencodeHttp(req, res, isSameOrigin, false);
+  });
+  app.use(['/_assets', '/icons', '/site.webmanifest', '/social-share.png'], (req, res) => {
+    proxyOpencodeHttp(req, res, isSameOrigin, true);
+  });
+
+  app.use(express.json({ limit: '36mb' }));
+
+  // Health & VM status routes
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, installed: isVmInstalled(), sessions: sessions.size });
+  });
+
+  app.get('/api/vm/status', async (req, res) => {
+    try {
+      const forceDisk = req.query.refresh === '1';
+      res.json(await buildStatusPayload(forceDisk));
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Status error' });
+    }
+  });
+
+  app.get('/api/vm/script', async (_req, res) => {
+    try {
+      res.json(await getFreerootScript());
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load script' });
+    }
+  });
+
+  app.post('/api/vm/install', async (req, res) => {
+    try {
+      const distroRaw = String(req.body?.distro || 'ubuntu-22.04');
+      const engineRaw = String(req.body?.enginePreference || 'auto');
+      const allowedDistros: DistroId[] = ['ubuntu-22.04'];
+      const allowedEngines: EnginePreference[] = ['auto', 'proot', 'proot-noseccomp', 'unshare-chroot'];
+      if (!allowedDistros.includes(distroRaw as DistroId)) {
+        res.status(400).json({ error: 'Unsupported distribution.' });
+        return;
+      }
+      if (!allowedEngines.includes(engineRaw as EnginePreference)) {
+        res.status(400).json({ error: 'Unsupported engine preference.' });
+        return;
+      }
+      killAllSessions();
+      void startVmInstall(distroRaw as DistroId, engineRaw as EnginePreference);
+      res.status(202).json({ ok: true, install: getInstallSnapshot() });
+    } catch (err) {
+      res.status(409).json({ error: err instanceof Error ? err.message : 'Install failed to start' });
+    }
+  });
+
+  app.post('/api/vm/cancel', (_req, res) => {
+    res.json({ ok: cancelVmInstall() });
+  });
+
+  app.post('/api/vm/engine', async (req, res) => {
+    try {
+      const engineRaw = String(req.body?.enginePreference || 'auto');
+      const allowedEngines: EnginePreference[] = ['auto', 'proot', 'proot-noseccomp', 'unshare-chroot'];
+      if (!allowedEngines.includes(engineRaw as EnginePreference)) {
+        res.status(400).json({ error: 'Unsupported engine preference.' });
+        return;
+      }
+      const meta = await switchEngine(engineRaw as EnginePreference);
+      res.json({ ok: true, meta });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Engine switch failed' });
+    }
+  });
+
+  app.post('/api/vm/wipe', async (_req, res) => {
+    try {
+      await stopOpencodeServer();
+      killAllSessions();
+      wipeVmSync();
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Wipe failed' });
+    }
+  });
+
+  // OpenCode CLI on-demand installer inside VM
+  app.get('/api/vm/opencode/status', (_req, res) => {
+    res.json(getOpencodeStatus());
+  });
+
+  app.post('/api/vm/opencode/install', (_req, res) => {
+    try {
+      void startOpencodeInstall().catch(() => {
+        // errors are pushed via opencode:state
+      });
+      res.status(202).json({ ok: true, opencode: getOpencodeStatus() });
+    } catch (err) {
+      res.status(409).json({ error: err instanceof Error ? err.message : 'Failed to start OpenCode install' });
+    }
+  });
+
+  app.post('/api/vm/opencode/cancel', (_req, res) => {
+    res.json({ ok: cancelOpencodeInstall() });
+  });
+
+  app.delete('/api/vm/opencode', async (_req, res) => {
+    try {
+      await stopOpencodeServer();
+      removeOpencode();
+      res.json({ ok: true, opencode: getOpencodeStatus(), opencodeServer: getOpencodeServerState() });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to remove OpenCode' });
+    }
+  });
+
+  // OpenCode default WebUI server lifecycle (opencode serve proxied at /opencode-ui/)
+  app.get('/api/vm/opencode/server/status', (_req, res) => {
+    res.json(getOpencodeServerState());
+  });
+
+  app.post('/api/vm/opencode/server/start', async (_req, res) => {
+    try {
+      const serverState = await startOpencodeServer();
+      res.status(202).json({ ok: true, opencodeServer: serverState });
+    } catch (err) {
+      res.status(409).json({ error: err instanceof Error ? err.message : 'Failed to start OpenCode server' });
+    }
+  });
+
+  app.post('/api/vm/opencode/server/stop', async (_req, res) => {
+    try {
+      const serverState = await stopOpencodeServer();
+      res.json({ ok: true, opencodeServer: serverState });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to stop OpenCode server' });
+    }
+  });
+
+  app.post('/api/vm/opencode/server/restart', async (_req, res) => {
+    try {
+      const serverState = await restartOpencodeServer();
+      res.status(202).json({ ok: true, opencodeServer: serverState });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to restart OpenCode server' });
+    }
+  });
+
+  // Session management
+  app.get('/api/sessions', (_req, res) => {
+    res.json({ sessions: listActiveSessions() });
+  });
+
+  app.delete('/api/sessions/:id', (req, res) => {
+    const id = req.params.id;
+    if (!SESSION_ID_RE.test(id)) {
+      res.status(400).json({ error: 'Invalid session ID.' });
+      return;
+    }
+    res.json({ ok: killSession(id) });
+  });
+
+  // File explorer (strictly jailed to VM rootfs)
+  app.get('/api/files/list', (req, res) => {
+    try {
+      const target = String(req.query.path || '/root');
+      res.json(listVmDir(target));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Cannot list directory' });
+    }
+  });
+
+  app.get('/api/files/read', (req, res) => {
+    try {
+      const target = String(req.query.path || '');
+      res.json(readVmFile(target));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Cannot read file' });
+    }
+  });
+
+  app.get('/api/files/download', (req, res) => {
+    try {
+      const target = String(req.query.path || '');
+      const { resolved, normalizedVirtual } = resolveVmPath(target);
+      const stat = fs.statSync(resolved);
+      if (!stat.isFile()) {
+        res.status(400).json({ error: 'Not a regular file.' });
+        return;
+      }
+      const filename = path.posix.basename(normalizedVirtual).replace(/["\r\n]/g, '_');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.setHeader('Content-Type', 'application/octet-stream');
+      fs.createReadStream(resolved).pipe(res);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Download failed' });
+    }
+  });
+
+  app.post('/api/files/write', (req, res) => {
+    try {
+      const target = String(req.body?.path || '');
+      const content = String(req.body?.content ?? '');
+      res.json(writeVmFile(target, content));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Write failed' });
+    }
+  });
+
+  app.post('/api/files/upload', (req, res) => {
+    try {
+      const dir = String(req.body?.dir || '/root');
+      const filename = String(req.body?.filename || '');
+      const base64 = String(req.body?.base64 || '');
+      res.json(uploadVmFile(dir, filename, base64));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Upload failed' });
+    }
+  });
+
+  app.post('/api/files/mkdir', (req, res) => {
+    try {
+      const target = String(req.body?.path || '');
+      res.json(mkdirVmDir(target));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'mkdir failed' });
+    }
+  });
+
+  app.delete('/api/files', (req, res) => {
+    try {
+      const target = String(req.query.path || '');
+      res.json(deleteVmPath(target));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Delete failed' });
+    }
+  });
+
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ noServer: true });
+  const allClients = new Set<WebSocket>();
+
+  server.on('upgrade', (req, socket, head) => {
+    const rawUrl = req.url || '/';
+    const pathname = rawUrl.split('?')[0];
+
+    if (pathname === '/ws/terminal') {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req);
+      });
+      return;
+    }
+
+    if (pathname === OPENCODE_UI_MOUNT || pathname.startsWith(`${OPENCODE_UI_MOUNT}/`)) {
+      proxyOpencodeUpgrade(req, socket, head, isSameOrigin);
+      return;
+    }
+
+    socket.destroy();
+  });
+
+  onVmEvent((event, payload) => {
+    broadcastJson(allClients, { type: event, payload });
+  });
+
+  onOpencodeEvent((event, payload) => {
+    broadcastJson(allClients, { type: event, payload });
+  });
+
+  onOpencodeServerEvent((event, payload) => {
+    broadcastJson(allClients, { type: event, payload });
+  });
+
+  wss.on('connection', (ws, req) => {
+    if (!isSameOrigin(req)) {
+      ws.close(1008, 'Origin mismatch');
+      return;
+    }
+
+    allClients.add(ws);
+    const attachedSessions = new Set<string>();
+
+    // Send initial status snapshot immediately
+    void buildStatusPayload(false).then((status) => {
+      sendJson(ws, { type: 'vm:status', payload: status });
+    });
+
+    ws.on('message', (rawData) => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(rawData.toString('utf8')) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      const type = String(msg.type || '');
+      if (type === 'ping') {
+        sendJson(ws, { type: 'pong', ts: Date.now() });
+        return;
+      }
+
+      if (type === 'term:attach') {
+        if (!isVmInstalled()) {
+          sendJson(ws, { type: 'error', message: 'VM is not installed yet.' });
+          return;
+        }
+        const rawId = typeof msg.sessionId === 'string' && SESSION_ID_RE.test(msg.sessionId)
+          ? msg.sessionId
+          : `sh-${crypto.randomBytes(4).toString('hex')}`;
+        const cols = Number(msg.cols) || 100;
+        const rows = Number(msg.rows) || 30;
+        const title = typeof msg.title === 'string' ? msg.title.slice(0, 32) : undefined;
+        const forceRestart = Boolean(msg.restart);
+
+        try {
+          if (forceRestart) {
+            killSession(rawId);
+          }
+          const session = createPtySession(rawId, cols, rows, title);
+          session.clients.add(ws);
+          attachedSessions.add(session.id);
+
+          sendJson(ws, {
+            type: 'term:ready',
+            sessionId: session.id,
+            title: session.title,
+            engine: session.engine,
+            exited: session.exited,
+            exitCode: session.exitCode,
+            scrollback: session.scrollback,
+          });
+          sendToPty(session, { type: 'resize', cols, rows });
+        } catch (err) {
+          sendJson(ws, {
+            type: 'error',
+            sessionId: rawId,
+            message: err instanceof Error ? err.message : 'Failed to start terminal session.',
+          });
+        }
+        return;
+      }
+
+      if (type === 'term:input') {
+        const sessionId = String(msg.sessionId || '');
+        const data = typeof msg.data === 'string' ? msg.data : '';
+        const session = sessions.get(sessionId);
+        if (!session || !data) return;
+        sendToPty(session, {
+          type: 'data',
+          data: Buffer.from(data, 'utf8').toString('base64'),
+        });
+        return;
+      }
+
+      if (type === 'term:resize') {
+        const sessionId = String(msg.sessionId || '');
+        const session = sessions.get(sessionId);
+        if (!session) return;
+        const cols = Math.max(10, Math.min(400, Math.round(Number(msg.cols) || 80)));
+        const rows = Math.max(4, Math.min(200, Math.round(Number(msg.rows) || 24)));
+        session.cols = cols;
+        session.rows = rows;
+        sendToPty(session, { type: 'resize', cols, rows });
+        return;
+      }
+
+      if (type === 'term:signal') {
+        const sessionId = String(msg.sessionId || '');
+        const sig = String(msg.sig || 'SIGINT').toUpperCase();
+        const session = sessions.get(sessionId);
+        if (!session) return;
+        sendToPty(session, { type: 'signal', sig });
+        return;
+      }
+
+      if (type === 'term:close') {
+        const sessionId = String(msg.sessionId || '');
+        if (SESSION_ID_RE.test(sessionId)) {
+          killSession(sessionId);
+          attachedSessions.delete(sessionId);
+          broadcastJson(allClients, { type: 'term:closed', sessionId });
+        }
+      }
+    });
+
+    ws.on('close', () => {
+      allClients.delete(ws);
+      for (const sid of attachedSessions) {
+        const session = sessions.get(sid);
+        if (session) session.clients.delete(ws);
+      }
+    });
+  });
+
+  // Mount Vite middleware in dev or serve built SPA in production
+  const distDir = path.resolve(__dirname, 'dist');
+  const distIndex = path.join(distDir, 'index.html');
+  const useStatic =
+    isProduction ||
+    process.env.SERVE_STATIC === '1' ||
+    (process.env.npm_lifecycle_event === 'start' && fs.existsSync(distIndex));
+
+  if (useStatic && fs.existsSync(distIndex)) {
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(distIndex);
+    });
+  } else {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  }
+
+  const shutdown = () => {
+    void stopOpencodeServer();
+    killAllSessions();
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2000).unref();
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`Freeroot Terminal WebUI listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Fatal server startup error:', err);
+  process.exit(1);
+});

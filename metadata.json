@@ -1,0 +1,6 @@
+{
+  "name": "Freeroot Terminal",
+  "description": "Browser-based interactive Linux terminal powered by foxytouxxx/freeroot Ubuntu PRoot virtual machine with live multi-session shells and file explorer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
