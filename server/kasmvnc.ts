@@ -590,7 +590,7 @@ export function buildInstallScript(): string {
 # Instalasi dari nol (Ubuntu 22.04/Jammy, amd64/arm64):
 #   1. KasmVNC (vncserver web-based, port 8444)
 #   2. Desktop XFCE (ringan, --no-install-recommends)
-#   3. Firefox (build resmi Mozilla di /opt, BUKAN Snap)
+#   3. Firefox ESR (build resmi Mozilla di /opt, BUKAN Snap; hemat RAM)
 #   4. OpenTunnel (URL publik HTTPS -> 127.0.0.1:8444)
 # ============================================================================
 
@@ -716,16 +716,21 @@ network:
 YAML
 
 # ---------------------------------------------------------------------------
-log "6/8 Instal Firefox (build resmi Mozilla, bukan Snap)"
-if [ -x /opt/firefox/firefox-bin ]; then
-  echo "Firefox sudah ada di /opt/firefox: $(/opt/firefox/firefox-bin --version 2>/dev/null | head -n1 || true)"
+log "6/8 Instal Firefox ESR (build resmi Mozilla, bukan Snap; hemat RAM)"
+FF_EXISTING="$(/opt/firefox/firefox-bin --version 2>/dev/null | head -n1 || true)"
+if [ -x /opt/firefox/firefox-bin ] && echo "$FF_EXISTING" | grep -qi esr; then
+  echo "Firefox ESR sudah ada di /opt/firefox: $FF_EXISTING"
 else
+  if [ -x /opt/firefox/firefox-bin ]; then
+    echo "Firefox non-ESR terpasang ($FF_EXISTING), diganti ke ESR..."
+    $SUDO rm -rf /opt/firefox
+  fi
   case "$(uname -m)" in
     x86_64|amd64) FF_OS="linux64" ;;
     aarch64|arm64) FF_OS="linux64-aarch64" ;;
     *) FF_OS="linux64" ;;
   esac
-  wget -q "https://download.mozilla.org/?product=firefox-latest-ssl&os=\${FF_OS}&lang=en-US" \\
+  wget -q "https://download.mozilla.org/?product=firefox-esr-latest-ssl&os=\${FF_OS}&lang=en-US" \\
     -O "$WORKDIR/firefox.tar"
   MAGIC="$(head -c 6 "$WORKDIR/firefox.tar" | od -An -tx1 | tr -d ' \\n')"
   case "$MAGIC" in
@@ -735,16 +740,74 @@ else
   esac
 fi
 
+# Wrapper: jalankan Firefox tanpa Snap, matikan user-ns sandbox di container.
 $SUDO rm -f /usr/local/bin/firefox
 printf '#!/bin/sh\\nexport MOZ_DISABLE_USERNS_SANDBOX=1\\nexec /opt/firefox/firefox "$@"\\n' \\
   | $SUDO tee /usr/local/bin/firefox >/dev/null
 $SUDO chmod +x /usr/local/bin/firefox
 
+# Enterprise policy: matikan telemetry, pengiriman data, dan cek default browser
+# agar tak berbicara ke luar dan tak memicu profil default (hemat RAM/jaringan).
+$SUDO mkdir -p /opt/firefox/distribution
+cat > "$WORKDIR/policies.json" <<'POLICIES'
+{
+  "policies": {
+    "DisableTelemetry": true,
+    "DisableFirefoxStudies": true,
+    "DisableFirefoxAccounts": true,
+    "DisablePocket": true,
+    "DisableAppUpdate": true,
+    "DisableDeveloperCommands": true,
+    "NoDefaultBookmarks": true,
+    "NoDefaultBrowserAgent": true,
+    "NoDefaultBrowserSearchEngines": true,
+    "DisplayBookmarksBar": false,
+    "Homepage": { "URL": "about:blank" },
+    "SearchEngines": { "Remove": ["Google", "Bing", "DuckDuckGo", "Amazon.com", "eBay", "Twitter", "Wikipedia (en)"] },
+    "ExtensionSettings": {},
+    "ExtensionUpdate": false
+  }
+}
+POLICIES
+$SUDO install -m 644 "$WORKDIR/policies.json" /opt/firefox/distribution/policies.json
+
+# Default preferences global (dibaca semua profil): batasi proses konten,
+# kurangi cache memori, matikan pemutaran otomatis, unload tab saat RAM rendah,
+# dan matikan crash reporter / health report.
+$SUDO mkdir -p /opt/firefox/defaults/pref
+cat > "$WORKDIR/firefox-light.js" <<'PREFS'
+// --- Firefox hemat RAM (applied to every profile) ---
+pref("dom.ipc.processCount", 1);
+pref("dom.ipc.processCount.bluetooth", 0);
+pref("browser.cache.memory.capacity", 32768);
+pref("browser.cache.memory.enable", true);
+pref("browser.sessionstore.interval", 600000);
+pref("browser.sessionstore.max_tabs_undo", 0);
+pref("browser.tabs.unloadOnLowMemory", true);
+pref("browser.tabs.unloadOnLowMemoryThreshold", 128);
+pref("browser.sessionstore.resume_from_crash", false);
+pref("datareporting.healthreport.uploadEnabled", false);
+pref("datareporting.policy.dataSubmissionEnabled", false);
+pref("toolkit.telemetry.enabled", false);
+pref("toolkit.telemetry.unified", false);
+pref("toolkit.telemetry.server", "");
+pref("browser.pingcentre.telemetry", false);
+pref("browser.newtabpage.activity-stream.telemetry", false);
+pref("browser.newtabpage.activity-stream.telemetry.endpoint", "");
+pref("browser.newtabpage.activity-stream.telemetry.url", "");
+pref("browser.send_pings.require_same_host", true);
+pref("media.autoplay.default", 0x5);
+pref("media.autoplay.block-event.enabled", true);
+pref("media.autoplay.block-webaudio", true);
+pref("media.autoplay.allow-ui-activation", false);
+PREFS
+$SUDO install -m 644 "$WORKDIR/firefox-light.js" /opt/firefox/defaults/pref/firefox-light.js
+
 cat > "$WORKDIR/firefox.desktop" <<'DESKTOP'
 [Desktop Entry]
 Type=Application
 Version=1.0
-Name=Firefox Web Browser
+Name=Firefox Web Browser (ESR)
 GenericName=Web Browser
 Comment=Browse the web
 Exec=firefox %u
