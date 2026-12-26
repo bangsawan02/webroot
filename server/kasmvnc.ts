@@ -77,8 +77,6 @@ export interface KasmvncState {
   mountPath: string;
   kasmUser: string;
   hasProxyAuth: boolean;
-  /** True bila secret server KASMVNC_PASSWORD/KASM_PASSWORD di-set. */
-  hasSecretPassword: boolean;
   publicUrl: string | null;
   firefoxVersion: string | null;
   error: string | null;
@@ -219,7 +217,6 @@ export function getKasmvncState(): KasmvncState {
     mountPath: `${KASMVNC_UI_MOUNT}/`,
     kasmUser: effectiveUser,
     hasProxyAuth: Boolean(runtime.kasmPass),
-    hasSecretPassword: hasKasmvncSecretPassword(),
     publicUrl: effectivePublicUrl,
     firefoxVersion: effectiveFirefox,
     error: runtime.error,
@@ -901,41 +898,57 @@ function sanitizePassword(raw: string | undefined): string {
   return trimmed;
 }
 
-// Deployment ini PUBLIC: password KasmVNC adalah gerbang sesi
-// desktop agar tidak dipakai sembarang pengunjung. Karena itu
-// password TIDAK PERNAH dipakai otomatis dari secret — secret
-// server KASMVNC_PASSWORD (alias KASM_PASSWORD, di-set di Secrets
-// panel seperti GH_TOKEN, tidak di-commit) hanya berfungsi sebagai
-// REFERENSI: password yang dimasukkan manual oleh pengunjung harus
-// sama dengan secret (bila secret di-set) sebelum sesi dibuka.
-// Tanpa secret, password manual dari form install berlaku dan
-// diverifikasi terhadap kasmpasswd di VM lewat probe sesi.
-export function hasKasmvncSecretPassword(): boolean {
-  return Boolean((process.env.KASMVNC_PASSWORD || process.env.KASM_PASSWORD || '').trim());
+// Password KasmVNC sekarang INTERNAL server, bukan gerbang user:
+// deployment ini public dijaga login gate aplikasi (APP_PASSWORD
+// di server.ts). Password desktop digenerate sekali oleh server,
+// disimpan 0600 di /root/.kasm-internal-password di dalam rootfs
+// VM (hanya terbaca dari dalam VM/server), dan dimuat otomatis
+// ke sesi proxy. User yang sudah login aplikasi tidak pernah
+// diminta password KasmVNC terpisah. Jalur legacy (unlock/reset
+// manual dari panel) tetap ada untuk VM lama yang kasmpasswd-nya
+// dibuat sebelum password internal ini ada; password yang terbukti
+// benar lewat probe langsung dipersist sebagai password internal.
+function internalKasmPasswordPath(): string {
+  return path.join(FREEROOT_DIR, 'root', '.kasm-internal-password');
 }
 
-function secretMatches(manual: string): boolean {
-  const secret = (process.env.KASMVNC_PASSWORD || process.env.KASM_PASSWORD || '').trim();
-  if (!secret) return true;
-  const a = Buffer.from(manual, 'utf8');
-  const b = Buffer.from(secret, 'utf8');
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+function readInternalKasmPassword(): string | null {
+  try {
+    const value = fs.readFileSync(internalKasmPasswordPath(), 'utf8').trim();
+    return value || null;
+  } catch {
+    return null;
+  }
 }
 
-function requireManualKasmPassword(explicit?: string | null): string {
+function persistInternalKasmPassword(pass: string): void {
+  try {
+    const file = internalKasmPasswordPath();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `${pass}\n`, { mode: 0o600 });
+  } catch {
+    // ignore — password tetap berlaku untuk sesi ini
+  }
+}
+
+function resolveInternalKasmPassword(explicit?: string | null): string {
   const manual = (explicit || '').trim();
-  if (!manual) {
-    throw new Error('Password KasmVNC wajib dimasukkan manual untuk membuka desktop.');
+  if (manual) {
+    const clean = sanitizePassword(manual);
+    persistInternalKasmPassword(clean);
+    return clean;
   }
-  if (!secretMatches(manual)) {
-    throw new Error('Password KasmVNC salah.');
+  const existing = readInternalKasmPassword();
+  if (existing) {
+    try {
+      return sanitizePassword(existing);
+    } catch {
+      // file internal korup — generate ulang di bawah
+    }
   }
-  return sanitizePassword(manual);
-}
-
-export function clearKasmvncProxyAuth(): void {
-  runtime.kasmPass = null;
-  emitState();
+  const generated = crypto.randomBytes(16).toString('hex');
+  persistInternalKasmPassword(generated);
+  return generated;
 }
 
 function runVmCommand(
@@ -976,7 +989,7 @@ export async function startKasmvncInstall(opts: KasmvncInstallOptions = {}): Pro
 
   const kasmUser = sanitizeSafeIdentifier(opts.kasmUser, 'kasm');
   const routeName = sanitizeSafeIdentifier(opts.routeName, 'kasmvnc');
-  const kasmPass = requireManualKasmPassword(opts.kasmPass);
+  const kasmPass = resolveInternalKasmPassword(opts.kasmPass);
   const skipTunnel = Boolean(opts.skipTunnel);
 
   const token = ++runtime.opToken;
@@ -1106,12 +1119,18 @@ export async function startKasmvncServer(opts: KasmvncInstallOptions = {}): Prom
   const kasmUser = opts.kasmUser ? sanitizeSafeIdentifier(opts.kasmUser, 'kasm') : meta?.kasmUser || runtime.kasmUser || 'kasm';
   const routeName = opts.routeName ? sanitizeSafeIdentifier(opts.routeName, 'kasmvnc') : meta?.routeName || 'kasmvnc';
   if (opts.kasmPass && opts.kasmPass.trim()) {
-    // Password yang diketik manual di form start: gerbangnya.
-    // Diverifikasi ke secret server bila secret di-set; secret
-    // TIDAK PERNAH dipakai otomatis menggantikan input manual,
-    // kalau begitu siapa pun yang membuka URL public langsung
-    // masuk tanpa tahu password.
-    runtime.kasmPass = requireManualKasmPassword(opts.kasmPass);
+    runtime.kasmPass = sanitizePassword(opts.kasmPass);
+  } else if (!runtime.kasmPass) {
+    // Tanpa ketikan manual: muat password internal yang disimpan
+    // server. Aksesnya sudah dijaga login gate aplikasi.
+    const internal = readInternalKasmPassword();
+    if (internal) {
+      try {
+        runtime.kasmPass = sanitizePassword(internal);
+      } catch {
+        // file internal tidak valid — sesi dibuka tanpa proxy auth
+      }
+    }
   }
   runtime.kasmUser = kasmUser;
 
@@ -1195,8 +1214,8 @@ export async function stopKasmvncServer(): Promise<KasmvncState> {
 
   runtime.serverStatus = 'stopped';
   runtime.error = null;
-  // Kunci lagi sesinya: start berikutnya wajib memasukkan password
-  // manual lagi (bukan memakai password sesi sebelumnya).
+  // Kosongkan password sesi di memory; start berikutnya memuatnya
+  // lagi dari file internal server.
   runtime.kasmPass = null;
   pushLog('system', 'KasmVNC dihentikan.');
   emitState();
@@ -1217,7 +1236,12 @@ export async function stopKasmvncServer(): Promise<KasmvncState> {
 
 export async function setKasmvncProxyAuth(user: string, pass: string): Promise<KasmvncState> {
   const cleanUser = sanitizeSafeIdentifier(user, 'kasm');
-  const cleanPass = requireManualKasmPassword(pass);
+  const manualPass = (pass || '').trim();
+  const internalPass = manualPass ? null : readInternalKasmPassword();
+  if (!manualPass && !internalPass) {
+    throw new Error('Password KasmVNC belum tersimpan di server. Masukkan password lama, atau buat password baru dari panel.');
+  }
+  const cleanPass = sanitizePassword(manualPass || internalPass || '');
   const prevUser = runtime.kasmUser;
   const prevPass = runtime.kasmPass;
   runtime.kasmUser = cleanUser;
@@ -1228,6 +1252,11 @@ export async function setKasmvncProxyAuth(user: string, pass: string): Promise<K
     runtime.kasmUser = prevUser;
     runtime.kasmPass = prevPass;
     throw new Error('Username atau password KasmVNC salah.');
+  }
+  if (probe.reachable) {
+    // Terbukti benar melawan kasmpasswd VM: simpan sebagai password
+    // internal agar sesi berikut tidak perlu prompt legacy lagi.
+    persistInternalKasmPassword(cleanPass);
   }
 
   emitState();
@@ -1278,6 +1307,7 @@ export async function resetKasmvncPassword(
 
   runtime.kasmUser = cleanUser;
   runtime.kasmPass = cleanPass;
+  persistInternalKasmPassword(cleanPass);
   writeMeta({
     kasmUser: cleanUser,
     publicUrl: runtime.publicUrl ?? meta?.publicUrl ?? null,

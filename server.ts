@@ -53,7 +53,6 @@ import {
 import {
   buildInstallScript as buildKasmvncInstallScript,
   cancelKasmvncInstall,
-  clearKasmvncProxyAuth,
   getKasmvncState,
   KASMVNC_UI_MOUNT,
   onKasmvncEvent,
@@ -362,6 +361,82 @@ function listActiveSessions() {
   }));
 }
 
+// ---------------------------------------------------------------------------
+// Login gate aplikasi (deployment PUBLIC). Bila secret APP_PASSWORD
+// (alias lama KASMVNC_PASSWORD) di-set di Secrets panel prod seperti
+// GH_TOKEN, seluruh API (/api/*), terminal WebSocket, dan proxy UI
+// (OpenCode/KasmVNC) wajib login dulu dengan password itu. Sesi
+// berupa cookie HttpOnly berumur 7 hari. Tanpa secret, gate mati
+// (local dev tetap terbuka) — password KasmVNC terpisah tidak ada
+// lagi; akses desktop dijaga gate ini dan password internal server.
+// ---------------------------------------------------------------------------
+const APP_SESSION_COOKIE = 'freeroot_session';
+const APP_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const appSessions = new Map<string, number>();
+
+function appPassword(): string {
+  return (process.env.APP_PASSWORD || process.env.KASMVNC_PASSWORD || '').trim();
+}
+
+function appGateEnabled(): boolean {
+  return appPassword().length > 0;
+}
+
+function parseCookies(req: { headers: http.IncomingMessage['headers'] }): Record<string, string> {
+  const out: Record<string, string> = {};
+  const raw = req.headers.cookie || '';
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    out[part.slice(0, idx).trim()] = part.slice(idx + 1).trim();
+  }
+  return out;
+}
+
+function hasValidAppSession(req: { headers: http.IncomingMessage['headers'] }): boolean {
+  if (!appGateEnabled()) return true;
+  const token = parseCookies(req)[APP_SESSION_COOKIE] || '';
+  if (!token) return false;
+  const expiry = appSessions.get(token) || 0;
+  if (expiry <= Date.now()) {
+    appSessions.delete(token);
+    return false;
+  }
+  return true;
+}
+
+function isGatedPath(pathname: string): boolean {
+  if (
+    pathname === '/api/auth/status' ||
+    pathname === '/api/auth/login' ||
+    pathname === '/api/auth/logout' ||
+    pathname === '/api/health'
+  ) {
+    return false;
+  }
+  if (pathname.startsWith('/api/')) return true;
+  if (pathname === OPENCODE_UI_MOUNT || pathname.startsWith(`${OPENCODE_UI_MOUNT}/`)) return true;
+  if (pathname === KASMVNC_UI_MOUNT || pathname.startsWith(`${KASMVNC_UI_MOUNT}/`)) return true;
+  if (
+    pathname === '/websockify' ||
+    pathname.startsWith('/_assets') ||
+    pathname.startsWith('/icons') ||
+    pathname === '/site.webmanifest' ||
+    pathname === '/social-share.png'
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function requireAppAuth(req: express.Request, res: express.Response, next: express.NextFunction): void {
+  if (!appGateEnabled() || !isGatedPath(req.path) || hasValidAppSession(req)) {
+    next();
+    return;
+  }
+  res.status(401).json({ error: 'Login diperlukan.', authRequired: true });
+}
+
 let autoProvisionRunning = false;
 
 async function waitUntil(predicate: () => boolean, timeoutMs: number): Promise<boolean> {
@@ -381,14 +456,10 @@ async function waitUntil(predicate: () => boolean, timeoutMs: number): Promise<b
 // Sekuensial agar tidak tabrakan apt lock antar-installer (tahap 1
 // menunggu selesai sebelum tahap 2 mulai). VM_AUTO_INSTALL=0
 // mematikan seluruhnya; tombol manual di UI tetap berfungsi sebagai
-// retry. Password KasmVNC untuk auto-install HANYA dari secret
-// server KASMVNC_PASSWORD (alias KASM_PASSWORD) yang di-set seperti
-// GH_TOKEN — tidak digenerate diam-diam. Secret itu hanya referensi
-// verifikasi: pengunjung tetap wajib mengetik password manual untuk
-// membuka sesi desktop (deployment ini public). Bila secret belum
-// di-set, tahap desktop dilewati dan user memasang manual dari panel
-// dengan memasukkan password sendiri. Tunnel publik default mati
-// untuk auto-install (KASMVNC_AUTO_TUNNEL=1 untuk menyalakannya).
+// retry. Password KasmVNC dikelola internal server (tidak ada
+// password terpisah untuk diketik user) — akses desktop dijaga
+// login gate aplikasi di atas. Tunnel publik default mati untuk
+// auto-install (KASMVNC_AUTO_TUNNEL=1 untuk menyalakannya).
 async function autoProvisionVm(reason: string): Promise<void> {
   if (process.env.VM_AUTO_INSTALL === '0') return;
   if (autoProvisionRunning || !isVmInstalled()) return;
@@ -412,23 +483,13 @@ async function autoProvisionVm(reason: string): Promise<void> {
 
     const kasm = getKasmvncState();
     if (!kasm.installing && !kasm.installed) {
-      const envPass = (process.env.KASMVNC_PASSWORD || process.env.KASM_PASSWORD || '').trim();
-      if (!envPass) {
-        console.log('[auto-provision] secret KASMVNC_PASSWORD belum di-set; tahap desktop dilewati. Set secret seperti GH_TOKEN lalu restart server, atau pasang manual dari panel Desktop dengan memasukkan password sendiri.');
-      } else {
-        try {
-          await startKasmvncInstall({
-            kasmPass: envPass,
-            skipTunnel: process.env.KASMVNC_AUTO_TUNNEL !== '1',
-          });
-          await waitUntil(() => !getKasmvncState().installing, 30 * 60 * 1000);
-          // Installer menyimpan password sesi di memory server;
-          // kunci lagi segera setelah auto-install selesai agar
-          // pengunjung public wajib mengetik password manual.
-          clearKasmvncProxyAuth();
-        } catch (err) {
-          console.error('[auto-provision] tahap KasmVNC/XFCE/Firefox gagal:', err instanceof Error ? err.message : String(err));
-        }
+      try {
+        await startKasmvncInstall({
+          skipTunnel: process.env.KASMVNC_AUTO_TUNNEL !== '1',
+        });
+        await waitUntil(() => !getKasmvncState().installing, 30 * 60 * 1000);
+      } catch (err) {
+        console.error('[auto-provision] tahap KasmVNC/XFCE/Firefox gagal:', err instanceof Error ? err.message : String(err));
       }
     }
     const afterKasm = getKasmvncState();
@@ -487,6 +548,10 @@ async function startServer() {
   app.disable('x-powered-by');
   app.set('trust proxy', true);
 
+  // Login gate aplikasi (public deployment): hanya path tergate yang
+  // ditolak 401; SPA/login dan aset statis tetap bisa dimuat.
+  app.use(requireAppAuth);
+
   // Mount OpenCode & KasmVNC reverse proxies BEFORE body parsers so POST/PUT/SSE stream untouched.
   app.use((req, res, next) => {
     const qIndex = req.url.indexOf('?');
@@ -513,6 +578,44 @@ async function startServer() {
   });
 
   app.use(express.json({ limit: '36mb' }));
+
+  // Login gate sesi (public; dikecualikan dari requireAppAuth di atas)
+  app.get('/api/auth/status', (req, res) => {
+    const enabled = appGateEnabled();
+    res.json({ enabled, authenticated: !enabled || hasValidAppSession(req) });
+  });
+  app.post('/api/auth/login', (req, res) => {
+    if (!appGateEnabled()) {
+      res.json({ ok: true, enabled: false, authenticated: true });
+      return;
+    }
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const expected = Buffer.from(appPassword(), 'utf8');
+    const candidate = Buffer.from(password, 'utf8');
+    const matches = candidate.length === expected.length && crypto.timingSafeEqual(candidate, expected);
+    if (!matches) {
+      res.status(401).json({ error: 'Password salah.' });
+      return;
+    }
+    const now = Date.now();
+    for (const [token, expiry] of appSessions) {
+      if (expiry <= now) appSessions.delete(token);
+    }
+    const token = crypto.randomBytes(32).toString('hex');
+    appSessions.set(token, now + APP_SESSION_TTL_MS);
+    const secure = req.secure || String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
+    res.setHeader(
+      'Set-Cookie',
+      `${APP_SESSION_COOKIE}=${token}; HttpOnly; Path=/; Max-Age=${Math.floor(APP_SESSION_TTL_MS / 1000)}; SameSite=Lax${secure ? '; Secure' : ''}`,
+    );
+    res.json({ ok: true, enabled: true, authenticated: true });
+  });
+  app.post('/api/auth/logout', (req, res) => {
+    const token = parseCookies(req)[APP_SESSION_COOKIE] || '';
+    if (token) appSessions.delete(token);
+    res.setHeader('Set-Cookie', `${APP_SESSION_COOKIE}=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax`);
+    res.json({ ok: true });
+  });
 
   // Health & VM status routes
   app.get('/api/health', (_req, res) => {
@@ -711,9 +814,9 @@ async function startServer() {
     try {
       const kasmUser = typeof req.body?.kasmUser === 'string' ? req.body.kasmUser : 'kasm';
       const kasmPass = typeof req.body?.kasmPass === 'string' ? req.body.kasmPass : '';
-      // Password wajib diisi manual di form (gerbang untuk
-      // deployment public); setKasmvncProxyAuth() memverifikasinya
-      // terhadap secret server KASMVNC_PASSWORD bila di-set.
+      // Jalur legacy unlock panel: password manual diverifikasi
+      // terhadap kasmpasswd VM, atau password internal server
+      // dipakai bila field kosong.
       const kasmState = await setKasmvncProxyAuth(kasmUser, kasmPass);
       res.json({ ok: true, kasmvnc: kasmState });
     } catch (err) {
@@ -893,6 +996,11 @@ async function startServer() {
   const allClients = new Set<WebSocket>();
 
   server.on('upgrade', (req, socket, head) => {
+    if (appGateEnabled() && !hasValidAppSession(req)) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     const rawUrl = req.url || '/';
     const pathname = rawUrl.split('?')[0];
 

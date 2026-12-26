@@ -20,7 +20,7 @@ interface KasmVncPaneProps {
   active: boolean;
   kasmvnc?: KasmvncState;
   busy: boolean;
-  onInstall: (opts: { kasmUser: string; kasmPass: string; routeName: string; skipTunnel: boolean }) => void;
+  onInstall: (opts: { kasmUser: string; kasmPass?: string; routeName: string; skipTunnel: boolean }) => void;
   onCancelInstall: () => void;
   onStartServer: (opts?: { kasmUser?: string; kasmPass?: string; skipTunnel?: boolean }) => void;
   onStopServer: () => void;
@@ -31,17 +31,6 @@ interface KasmVncPaneProps {
   onSyncRepo: () => void;
   onViewScript: () => void;
   onSwitchToTerminal: () => void;
-}
-
-function generateClientPassword(): string {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
-  const bytes = new Uint8Array(14);
-  crypto.getRandomValues(bytes);
-  let out = '';
-  for (let i = 0; i < bytes.length; i++) {
-    out += chars[bytes[i] % chars.length];
-  }
-  return out;
 }
 
 function formatKasmPhase(phase?: KasmvncState['phase'], step = 0): string {
@@ -87,11 +76,6 @@ export function KasmVncPane({
 }: KasmVncPaneProps) {
   const [frameKey, setFrameKey] = useState(0);
   const [kasmUser, setKasmUser] = useState('kasm');
-  // Mulai kosong: password wajib diketik manual (gerbang untuk
-  // deployment public) dan diverifikasi ke secret server
-  // KASMVNC_PASSWORD bila di-set. Tombol "Acak Baru" tetap tersedia
-  // untuk generate yang terlihat di form.
-  const [kasmPass, setKasmPass] = useState('');
   const [routeName, setRouteName] = useState('kasmvnc');
   const [enableTunnel, setEnableTunnel] = useState(true);
   const [unlockPass, setUnlockPass] = useState('');
@@ -310,7 +294,7 @@ export function KasmVncPane({
                 </button>
               </div>
             ) : (
-              <span className="text-slate-500">Password tidak tersimpan di sesi ini — buat baru di samping.</span>
+              <span className="text-slate-500">Password KasmVNC dikelola internal server — buat baru di samping hanya untuk reset.</span>
             )}
           </div>
           <div className="flex items-center gap-1.5">
@@ -490,15 +474,7 @@ export function KasmVncPane({
                 </div>
               )}
 
-              <div className="flex items-center justify-between gap-3">
-                <button
-                  type="button"
-                  onClick={() => void copyValue('pass', kasmPass)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-700 hover:bg-slate-800 text-xs text-slate-300 cursor-pointer"
-                >
-                  {copiedKey === 'pass' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                  {copiedKey === 'pass' ? 'Password Tersalin' : `Salin Password (${kasmUser})`}
-                </button>
+              <div className="flex items-center justify-end gap-3">
                 <button
                   type="button"
                   onClick={onCancelInstall}
@@ -554,44 +530,6 @@ export function KasmVncPane({
                   </div>
                 </div>
 
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between">
-                    <label htmlFor="kasm-pass" className="block text-xs text-slate-400">
-                      Password KasmVNC
-                    </label>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => void copyValue('pass', kasmPass)}
-                        className="text-[11px] text-slate-400 hover:text-slate-200 cursor-pointer"
-                      >
-                        {copiedKey === 'pass' ? 'Tersalin' : 'Salin'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setKasmPass(generateClientPassword())}
-                        className="text-[11px] text-emerald-400 hover:text-emerald-300 cursor-pointer"
-                      >
-                        Acak Baru
-                      </button>
-                    </div>
-                  </div>
-                  <input
-                    id="kasm-pass"
-                    type="text"
-                    value={kasmPass}
-                    onChange={(e) => setKasmPass(e.target.value)}
-                    placeholder="Masukkan password manual untuk desktop"
-                    className="w-full px-2.5 py-1.5 rounded-md bg-[#090C10] border border-slate-800 text-xs font-mono text-slate-100 focus:outline-none focus:border-emerald-500/70"
-                  />
-                  <p className="text-[11px] text-slate-500 leading-snug">
-                    Aplikasi ini public — password ini gerbangnya agar desktop tidak dipakai sembarang orang. Password yang
-                    sama wajib dimasukkan lagi tiap membuka sesi. Bila secret server{' '}
-                    <code className="font-mono text-slate-300">KASMVNC_PASSWORD</code> sudah di-set (seperti GH_TOKEN), isinya harus sama dengan secret itu.
-                    {kasmvnc?.hasSecretPassword ? ' Secret server saat ini terdeteksi aktif.' : ''}
-                  </p>
-                </div>
-
                 <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer pt-1">
                   <input
                     type="checkbox"
@@ -622,12 +560,10 @@ export function KasmVncPane({
               <div className="flex flex-wrap items-center justify-center gap-2.5">
                 <button
                   type="button"
-                  disabled={busy || !kasmPass.trim()}
+                  disabled={busy}
                   onClick={() => {
-                    setSessionPass(kasmPass);
                     onInstall({
                       kasmUser,
-                      kasmPass,
                       routeName,
                       skipTunnel: !enableTunnel,
                     });
@@ -685,11 +621,7 @@ export function KasmVncPane({
                   className="w-full px-3 py-2 rounded-md bg-[#090C10] border border-slate-800 text-xs text-slate-100 focus:outline-none focus:border-emerald-500/70"
                 />
                 <p className="text-[11px] text-slate-500 leading-snug">
-                  {kasmvnc?.hasSecretPassword ? (
-                    <>Password harus sama dengan secret server <code className="font-mono text-slate-300">KASMVNC_PASSWORD</code>.</>
-                  ) : (
-                    'Masukkan password yang diset saat install desktop.'
-                  )}
+                  Jalur lama saja: desktop ini dibuat sebelum password internal server ada. Masukkan password lama, atau buat baru di bawah.
                 </p>
                 <button
                   type="button"
@@ -757,35 +689,11 @@ export function KasmVncPane({
                 </div>
               )}
 
-              <div className="w-full max-w-sm text-left space-y-1">
-                <label htmlFor="kasm-start-pass" className="block text-xs text-slate-400">
-                  Password KasmVNC (wajib untuk memulai desktop)
-                </label>
-                <input
-                  id="kasm-start-pass"
-                  type="password"
-                  value={unlockPass}
-                  onChange={(e) => setUnlockPass(e.target.value)}
-                  placeholder="Masukkan password untuk memulai desktop"
-                  className="w-full px-3 py-2 rounded-md bg-[#090C10] border border-slate-800 text-xs text-slate-100 focus:outline-none focus:border-emerald-500/70"
-                />
-                <p className="text-[11px] text-slate-500 leading-snug">
-                  {kasmvnc?.hasSecretPassword ? (
-                    <>Aplikasi ini public: password yang diketik di sini diverifikasi ke secret server <code className="font-mono text-slate-300">KASMVNC_PASSWORD</code> sebelum desktop dibuka.</>
-                  ) : (
-                    <>Aplikasi ini public. Set <code className="font-mono text-slate-300">KASMVNC_PASSWORD</code> seperti GH_TOKEN sebagai password acuan, lalu masukkan password yang sama di sini tiap memulai desktop.</>
-                  )}
-                </p>
-              </div>
-
               <div className="flex flex-wrap items-center justify-center gap-2.5">
                 <button
                   type="button"
-                  disabled={busy || !unlockPass.trim()}
-                  onClick={() => {
-                    setSessionPass(unlockPass.trim() || null);
-                    onStartServer({ kasmPass: unlockPass.trim() || undefined, skipTunnel: !enableTunnel });
-                  }}
+                  disabled={busy}
+                  onClick={() => onStartServer({ skipTunnel: !enableTunnel })}
                   className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white transition-colors cursor-pointer"
                 >
                   <Monitor className="w-3.5 h-3.5" />

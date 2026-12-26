@@ -9,6 +9,8 @@ import {
   GitBranch,
   Globe,
   Loader2,
+  Lock,
+  LogOut,
   Menu,
   Minus,
   Monitor,
@@ -25,7 +27,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { FileExplorer } from './components/FileExplorer';
 import { KasmVncPane } from './components/KasmVncPane';
 import { OpencodeWebPane } from './components/OpencodeWebPane';
@@ -36,6 +38,7 @@ import {
   formatEngineLabel,
   QUICK_COMMANDS,
   TERMINAL_THEMES,
+  type AppAuthState,
   type ClientTab,
   type DistroId,
   type EnginePreference,
@@ -58,6 +61,10 @@ interface TerminalApi {
 
 export default function App() {
   const [status, setStatus] = useState<VmStatus | null>(null);
+  const [authState, setAuthState] = useState<AppAuthState | null>(null);
+  const [loginPass, setLoginPass] = useState('');
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [loginBusy, setLoginBusy] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
@@ -131,6 +138,10 @@ export default function App() {
   const fetchStatus = useCallback(async (forceRefresh = false) => {
     try {
       const res = await fetch(`/api/vm/status${forceRefresh ? '?refresh=1' : ''}`);
+      if (res.status === 401) {
+        setAuthState({ enabled: true, authenticated: false });
+        return;
+      }
       if (!res.ok) return;
       const data = (await res.json()) as VmStatus;
       setStatus(data);
@@ -144,6 +155,52 @@ export default function App() {
       // ignore transient error
     }
   }, []);
+
+  // Login gate aplikasi (public deployment): secret APP_PASSWORD
+  // di server. Status diambil sekali saat mount; bila gate aktif
+  // dan belum login, seluruh UI diganti layar login di bawah.
+  useEffect(() => {
+    let disposed = false;
+    fetch('/api/auth/status')
+      .then(async (res) => (res.ok ? ((await res.json()) as AppAuthState) : null))
+      .then((data) => {
+        if (!disposed) setAuthState(data || { enabled: false, authenticated: true });
+      })
+      .catch(() => {
+        if (!disposed) setAuthState({ enabled: false, authenticated: true });
+      });
+    return () => {
+      disposed = true;
+    };
+  }, []);
+
+  const handleLogin = async (e: FormEvent) => {
+    e.preventDefault();
+    setLoginBusy(true);
+    setLoginError(null);
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: loginPass }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) throw new Error(data.error || 'Gagal masuk.');
+      window.location.reload();
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : 'Gagal masuk.');
+      setLoginBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await fetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // abaikan — reload tetap membersihkan sesi UI
+    }
+    window.location.reload();
+  };
 
   // Persist UI preferences locally
   useEffect(() => {
@@ -448,7 +505,7 @@ export default function App() {
 
   const handleInstallKasmvnc = async (opts: {
     kasmUser: string;
-    kasmPass: string;
+    kasmPass?: string;
     routeName: string;
     skipTunnel: boolean;
   }) => {
@@ -778,6 +835,56 @@ export default function App() {
 
   const isInstalled = Boolean(status?.installed);
 
+  if (authState === null) {
+    return (
+      <div className="h-[100dvh] w-full flex items-center justify-center bg-[#090C10] text-slate-300">
+        <div className="flex items-center gap-2 text-sm">
+          <Loader2 className="w-4 h-4 animate-spin text-emerald-400" />
+          Memuat...
+        </div>
+      </div>
+    );
+  }
+
+  if (authState.enabled && !authState.authenticated) {
+    return (
+      <div className="h-[100dvh] w-full flex items-center justify-center bg-[#090C10] text-slate-100 p-4">
+        <form
+          onSubmit={handleLogin}
+          className="w-full max-w-sm rounded-lg border border-slate-800 bg-[#0E131A] p-6 space-y-4"
+        >
+          <div className="space-y-1.5 text-center">
+            <div className="flex items-center justify-center gap-2 text-lg font-semibold text-slate-50" style={{ fontFamily: 'var(--font-display)' }}>
+              <Lock className="w-5 h-5 text-emerald-400" />
+              Freeroot
+            </div>
+            <p className="text-sm text-slate-400 leading-relaxed">
+              Aplikasi ini public. Masukkan password untuk membuka terminal, desktop, dan file VM.
+            </p>
+          </div>
+          <input
+            type="password"
+            value={loginPass}
+            onChange={(e) => setLoginPass(e.target.value)}
+            placeholder="Password"
+            autoFocus
+            className="w-full px-3 py-2 rounded-md bg-[#090C10] border border-slate-800 text-sm text-slate-100 focus:outline-none focus:border-emerald-500/70"
+          />
+          {loginError && (
+            <div className="rounded-md border border-red-900/70 bg-red-950/40 px-3 py-2 text-xs text-red-300">{loginError}</div>
+          )}
+          <button
+            type="submit"
+            disabled={loginBusy || !loginPass}
+            className="w-full py-2 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-sm font-medium text-white transition-colors cursor-pointer"
+          >
+            {loginBusy ? 'Memeriksa...' : 'Masuk'}
+          </button>
+        </form>
+      </div>
+    );
+  }
+
   return (
     <div className="h-[100dvh] w-full flex flex-col bg-[#090C10] text-slate-100 overflow-hidden">
       {/* Top Bar — clean single-row, 3-zone workstation header */}
@@ -899,6 +1006,17 @@ export default function App() {
 
         {/* Zone 3: Connection indicator + primary action */}
         <div className="flex items-center gap-2 shrink-0">
+          {authState.enabled && (
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              title="Keluar"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-slate-700 hover:bg-slate-800 text-xs text-slate-300 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">Keluar</span>
+            </button>
+          )}
           <div className="hidden sm:flex items-center gap-1.5 text-xs text-slate-400 whitespace-nowrap">
             {wsConnected ? (
               <>

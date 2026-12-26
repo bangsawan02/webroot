@@ -159,7 +159,6 @@ export interface KasmvncState {
   mountPath: string;
   kasmUser: string;
   hasProxyAuth: boolean;
-  hasSecretPassword?: boolean;
   publicUrl: string | null;
   firefoxVersion: string | null;
   error: string | null;
@@ -185,6 +184,11 @@ export interface GitOnDemandState {
   error: string | null;
   lastResult: string | null;
   logs: GitOnDemandLog[];
+}
+
+export interface AppAuthState {
+  enabled: boolean;
+  authenticated: boolean;
 }
 
 export interface VmStatus {
