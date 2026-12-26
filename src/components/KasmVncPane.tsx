@@ -87,7 +87,10 @@ export function KasmVncPane({
 }: KasmVncPaneProps) {
   const [frameKey, setFrameKey] = useState(0);
   const [kasmUser, setKasmUser] = useState('kasm');
-  const [kasmPass, setKasmPass] = useState(() => generateClientPassword());
+  // Mulai kosong: user mengisi manual, atau kosongkan untuk memakai
+  // secret server KASMVNC_PASSWORD yang di-set seperti GH_TOKEN.
+  // Tombol "Acak Baru" tetap tersedia untuk generate yang terlihat.
+  const [kasmPass, setKasmPass] = useState('');
   const [routeName, setRouteName] = useState('kasmvnc');
   const [enableTunnel, setEnableTunnel] = useState(true);
   const [unlockPass, setUnlockPass] = useState('');
@@ -577,8 +580,14 @@ export function KasmVncPane({
                     type="text"
                     value={kasmPass}
                     onChange={(e) => setKasmPass(e.target.value)}
+                    placeholder="Masukkan password manual, atau kosongkan untuk secret server"
                     className="w-full px-2.5 py-1.5 rounded-md bg-[#090C10] border border-slate-800 text-xs font-mono text-slate-100 focus:outline-none focus:border-emerald-500/70"
                   />
+                  <p className="text-[11px] text-slate-500 leading-snug">
+                    Password yang sama dipakai untuk membuka desktop. Bisa juga di-set sekali sebagai secret server{' '}
+                    <code className="font-mono text-slate-300">KASMVNC_PASSWORD</code> (seperti GH_TOKEN), lalu field ini dikosongkan.
+                    {kasmvnc?.hasSecretPassword ? ' Secret server saat ini terdeteksi aktif.' : ''}
+                  </p>
                 </div>
 
                 <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer pt-1">
@@ -673,9 +682,14 @@ export function KasmVncPane({
                   placeholder="Password KasmVNC"
                   className="w-full px-3 py-2 rounded-md bg-[#090C10] border border-slate-800 text-xs text-slate-100 focus:outline-none focus:border-emerald-500/70"
                 />
+                {kasmvnc?.hasSecretPassword && (
+                  <p className="text-[11px] text-slate-500 leading-snug">
+                    Kosongkan untuk memakai secret server <code className="font-mono text-slate-300">KASMVNC_PASSWORD</code>.
+                  </p>
+                )}
                 <button
                   type="button"
-                  disabled={!unlockPass.trim() || busy}
+                  disabled={busy || (!unlockPass.trim() && !kasmvnc?.hasSecretPassword)}
                   onClick={() => {
                     setSessionPass(unlockPass);
                     onUnlockProxy(effectiveUser, unlockPass);
@@ -739,11 +753,35 @@ export function KasmVncPane({
                 </div>
               )}
 
+              <div className="w-full max-w-sm text-left space-y-1">
+                <label htmlFor="kasm-start-pass" className="block text-xs text-slate-400">
+                  Password KasmVNC{!kasmvnc?.hasSecretPassword ? ' (wajib bila secret server belum di-set)' : ' (opsional)'}
+                </label>
+                <input
+                  id="kasm-start-pass"
+                  type="password"
+                  value={unlockPass}
+                  onChange={(e) => setUnlockPass(e.target.value)}
+                  placeholder="Masukkan password untuk memulai desktop"
+                  className="w-full px-3 py-2 rounded-md bg-[#090C10] border border-slate-800 text-xs text-slate-100 focus:outline-none focus:border-emerald-500/70"
+                />
+                <p className="text-[11px] text-slate-500 leading-snug">
+                  {kasmvnc?.hasSecretPassword ? (
+                    <>Password ini dipakai untuk sesi ini; kosongkan untuk memakai secret server <code className="font-mono text-slate-300">KASMVNC_PASSWORD</code>.</>
+                  ) : (
+                    <>Tidak ada secret server. Set <code className="font-mono text-slate-300">KASMVNC_PASSWORD</code> seperti GH_TOKEN agar tidak perlu memasukkan password tiap memulai desktop, atau isi manual di sini.</>
+                  )}
+                </p>
+              </div>
+
               <div className="flex flex-wrap items-center justify-center gap-2.5">
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => onStartServer({ skipTunnel: !enableTunnel })}
+                  onClick={() => {
+                    setSessionPass(unlockPass.trim() || null);
+                    onStartServer({ kasmPass: unlockPass.trim() || undefined, skipTunnel: !enableTunnel });
+                  }}
                   className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white transition-colors cursor-pointer"
                 >
                   <Monitor className="w-3.5 h-3.5" />

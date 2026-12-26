@@ -159,6 +159,7 @@ export interface KasmvncState {
   mountPath: string;
   kasmUser: string;
   hasProxyAuth: boolean;
+  hasSecretPassword?: boolean;
   publicUrl: string | null;
   firefoxVersion: string | null;
   error: string | null;

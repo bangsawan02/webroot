@@ -380,10 +380,12 @@ async function waitUntil(predicate: () => boolean, timeoutMs: number): Promise<b
 // Sekuensial agar tidak tabrakan apt lock antar-installer (tahap 1
 // menunggu selesai sebelum tahap 2 mulai). VM_AUTO_INSTALL=0
 // mematikan seluruhnya; tombol manual di UI tetap berfungsi sebagai
-// retry. Password KasmVNC auto-install: env KASMVNC_PASSWORD bila
-// di-set, selain itu digenerate dan disimpan (0600) di
-// /root/.kasm-auto-password di dalam VM. Tunnel publik default mati
-// untuk auto-install (KASMVNC_AUTO_TUNNEL=1 untuk menyalakannya).
+// retry. Password KasmVNC untuk auto-install HANYA dari secret
+// server KASMVNC_PASSWORD (alias KASM_PASSWORD) yang di-set seperti
+// GH_TOKEN — tidak digenerate diam-diam. Bila secret belum di-set,
+// tahap desktop dilewati dan user memasang manual dari panel dengan
+// memasukkan password sendiri. Tunnel publik default mati untuk
+// auto-install (KASMVNC_AUTO_TUNNEL=1 untuk menyalakannya).
 async function autoProvisionVm(reason: string): Promise<void> {
   if (process.env.VM_AUTO_INSTALL === '0') return;
   if (autoProvisionRunning || !isVmInstalled()) return;
@@ -407,26 +409,19 @@ async function autoProvisionVm(reason: string): Promise<void> {
 
     const kasm = getKasmvncState();
     if (!kasm.installing && !kasm.installed) {
-      const envPass = (process.env.KASMVNC_PASSWORD || '').trim();
-      const kasmPass = envPass || crypto.randomBytes(9).toString('hex');
-      try {
-        await startKasmvncInstall({
-          kasmPass,
-          skipTunnel: process.env.KASMVNC_AUTO_TUNNEL !== '1',
-        });
-        if (!envPass) {
-          try {
-            const passFile = path.join(FREEROOT_DIR, 'root', '.kasm-auto-password');
-            fs.mkdirSync(path.dirname(passFile), { recursive: true });
-            fs.writeFileSync(passFile, `user=kasm\npassword=${kasmPass}\n`, { mode: 0o600 });
-            console.log('[auto-provision] password KasmVNC tersimpan di /root/.kasm-auto-password (di dalam VM)');
-          } catch {
-            // ignore — password tetap bisa di-reset dari panel
-          }
+      const envPass = (process.env.KASMVNC_PASSWORD || process.env.KASM_PASSWORD || '').trim();
+      if (!envPass) {
+        console.log('[auto-provision] secret KASMVNC_PASSWORD belum di-set; tahap desktop dilewati. Set secret seperti GH_TOKEN lalu restart server, atau pasang manual dari panel Desktop dengan memasukkan password sendiri.');
+      } else {
+        try {
+          await startKasmvncInstall({
+            kasmPass: envPass,
+            skipTunnel: process.env.KASMVNC_AUTO_TUNNEL !== '1',
+          });
+          await waitUntil(() => !getKasmvncState().installing, 30 * 60 * 1000);
+        } catch (err) {
+          console.error('[auto-provision] tahap KasmVNC/XFCE/Firefox gagal:', err instanceof Error ? err.message : String(err));
         }
-        await waitUntil(() => !getKasmvncState().installing, 30 * 60 * 1000);
-      } catch (err) {
-        console.error('[auto-provision] tahap KasmVNC/XFCE/Firefox gagal:', err instanceof Error ? err.message : String(err));
       }
     }
     const afterKasm = getKasmvncState();
@@ -709,10 +704,9 @@ async function startServer() {
     try {
       const kasmUser = typeof req.body?.kasmUser === 'string' ? req.body.kasmUser : 'kasm';
       const kasmPass = typeof req.body?.kasmPass === 'string' ? req.body.kasmPass : '';
-      if (!kasmPass.trim()) {
-        res.status(400).json({ error: 'Password KasmVNC wajib diisi.' });
-        return;
-      }
+      // Password boleh kosong dari form: setKasmvncProxyAuth()
+      // memakainya bila diisi manual, selain itu memakai secret
+      // server KASMVNC_PASSWORD, dan error jelas bila keduanya kosong.
       const kasmState = await setKasmvncProxyAuth(kasmUser, kasmPass);
       res.json({ ok: true, kasmvnc: kasmState });
     } catch (err) {
