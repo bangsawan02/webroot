@@ -19,7 +19,7 @@ if [ "${SKIP_APT:-0}" != "1" ] && command -v apt-get >/dev/null 2>&1; then
     if command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi
   fi
   $SUDO apt-get update -qq
-  $SUDO apt-get install -y -qq gcc gcc-aarch64-linux-gnu libsqlite3-dev
+  $SUDO apt-get install -y -qq gcc gcc-aarch64-linux-gnu libsqlite3-dev ccache
   if command -v dpkg >/dev/null 2>&1; then
     $SUDO dpkg --add-architecture arm64 || true
     # ARM64 indexes live on ports.ubuntu.com (archive.ubuntu.com 404s
@@ -39,7 +39,10 @@ fi
 
 CC="${CC:-gcc}"
 CROSS_CC="${CROSS_CC:-aarch64-linux-gnu-gcc}"
-CFLAGS="-O2 -std=c11 -Wall -Wextra -D_FILE_OFFSET_BITS=64 -DHAVE_SQLITE3"
+# -Os (bukan -O2): cc1/ld memakai RAM jauh lebih kecil dan binary
+# static-nya lebih kecil — penting saat build lokal di container
+# kecil; di CI nyaris tidak ada beda waktu untuk satu file ini.
+CFLAGS="-Os -std=c11 -Wall -Wextra -D_FILE_OFFSET_BITS=64 -DHAVE_SQLITE3"
 
 echo "[native-build] amd64 -> $out_dir/backup-tool-amd64"
 # shellcheck disable=SC2086

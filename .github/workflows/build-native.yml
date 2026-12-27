@@ -26,8 +26,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # ccache antar-run: object backup-tool.o (dan turunannya) dipakai
+      # ulang bila compiler+flags+source identik. Cache per-os/arch
+      # runner; restore-keys prefix membuat run dengan source berubah
+      # tetap dapat cache lama sebagai basis.
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/backup-tool.c', 'native/build.sh', '.github/workflows/build-native.yml') }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Build amd64 + arm64 (static)
+        env:
+          CC: ccache gcc
+          CROSS_CC: ccache aarch64-linux-gnu-gcc
         run: sh native/build.sh
+
+      - name: ccache statistics
+        run: ccache --show-stats || true
 
       - name: Smoke test amd64 binary
         run: |

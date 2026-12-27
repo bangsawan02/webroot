@@ -11,7 +11,7 @@
 #   make arm64 SQLITE_LIBS="/path/to/arm64/libsqlite3.a -lpthread -ldl -lm"
 CC ?= gcc
 CROSS_CC ?= aarch64-linux-gnu-gcc
-CFLAGS ?= -O2 -std=c11 -Wall -Wextra -D_FILE_OFFSET_BITS=64
+CFLAGS ?= -Os -std=c11 -Wall -Wextra -D_FILE_OFFSET_BITS=64
 SQLITE_LIBS ?= -lsqlite3 -lpthread -ldl -lm
 ARM64_SQLITE_LIBS ?= -L/usr/lib/aarch64-linux-gnu -lsqlite3 -lpthread -ldl -lm
 OUT_DIR ?= ../assets/native
