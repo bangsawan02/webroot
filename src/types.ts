@@ -189,8 +189,6 @@ export interface GitOnDemandState {
   vmInstalled: boolean;
   gitInstalled: boolean;
   gitVersion: string | null;
-  pythonInstalled?: boolean;
-  pythonVersion?: string | null;
   aptUtilsInstalled?: boolean;
   gitDir: string;
   gitDirReady: boolean;
@@ -384,10 +382,10 @@ export const QUICK_COMMANDS: QuickCommand[] = [
   },
   {
     id: 'git-on-demand',
-    label: 'Git + Python On-Demand (VM)',
-    description: 'Siapkan apt-utils, git, python3 + direktori /root/git + safe.directory di VM (otomatis jalan habis VM terpasang; script /usr/local/bin/on-demand-git.sh)',
+    label: 'Git On-Demand (VM)',
+    description: 'Siapkan apt-utils, git + direktori /root/git + safe.directory di VM (otomatis jalan habis VM terpasang; script /usr/local/bin/on-demand-git.sh)',
     command:
-      'test -x /usr/local/bin/on-demand-git.sh && sh /usr/local/bin/on-demand-git.sh || (mkdir -p /root/git && chmod 755 /root/git && (command -v git >/dev/null 2>&1 || (apt-get update && apt-get install -y git)) && (command -v python3 >/dev/null 2>&1 || apt-get install -y python3) && (git config --global --get-all safe.directory 2>/dev/null | grep -qxF /root/git || git config --global --add safe.directory /root/git) && git --version && python3 --version)\n',
+      'test -x /usr/local/bin/on-demand-git.sh && sh /usr/local/bin/on-demand-git.sh || (mkdir -p /root/git && chmod 755 /root/git && (command -v git >/dev/null 2>&1 || (apt-get update && apt-get install -y git)) && (git config --global --get-all safe.directory 2>/dev/null | grep -qxF /root/git || git config --global --add safe.directory /root/git) && git --version)\n',
   },
   {
     id: 'disk-usage',

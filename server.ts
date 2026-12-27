@@ -458,21 +458,17 @@ async function waitUntil(predicate: () => boolean, timeoutMs: number): Promise<b
 // (tarball ubuntu-base selesai di-extract, event 'vm:ready') atau
 // saat server start dengan VM yang sudah ada, jalankan sekuensial:
 //   0. restore DB OpenCode + profil Firefox dari arsip repo
-//   1. apt-get update + apt-utils, git, python3 (on-demand di VM)
-//   2. KasmVNC + XFCE + Firefox, bila desktop belum terpasang
-// Sekuensial agar tidak tabrakan apt lock antar-installer (tahap 1
-// menunggu selesai sebelum tahap 2 mulai). VM_AUTO_INSTALL=0
-// mematikan seluruhnya; tombol manual di UI tetap berfungsi sebagai
-// retry. Password KasmVNC dikelola internal server (tidak ada
-// password terpisah untuk diketik user) — akses desktop dijaga
-// login gate aplikasi di atas. Tunnel publik default mati untuk
-// auto-install (KASMVNC_AUTO_TUNNEL=1 untuk menyalakannya).
+//   1. apt-get update + apt-utils, git (on-demand di VM)
+// Desktop (KasmVNC + XFCE + Firefox) SENGAJA tidak auto: hanya
+// dipasang dari klik manual di panel Desktop, seperti OpenCode.
+// VM_AUTO_INSTALL=0 mematikan seluruhnya; tombol manual di UI tetap
+// berfungsi sebagai retry.
 async function autoProvisionVm(reason: string): Promise<void> {
   if (process.env.VM_AUTO_INSTALL === '0') return;
   if (autoProvisionRunning || !isVmInstalled()) return;
   autoProvisionRunning = true;
   try {
-    console.log(`[auto-provision] mulai (${reason}): restore DB, apt update + apt-utils git python3, lalu KasmVNC/XFCE/Firefox bila belum terpasang`);
+    console.log(`[auto-provision] mulai (${reason}): restore DB/Firefox, apt update + apt-utils git (desktop manual dari panel)`);
     // 0) Restore DB OpenCode dari arsip repo. Penting setelah hard
     // restart + VM baru di-extract: prestart saja tidak cukup karena
     // instalasi VM menghapus rootfs — restore di sini terjadi setelah
@@ -498,30 +494,17 @@ async function autoProvisionVm(reason: string): Promise<void> {
       await waitUntil(() => !getGitOnDemandState().busy, 20 * 60 * 1000);
     }
     const beforeGit = getGitOnDemandState();
-    if (!(beforeGit.gitInstalled && beforeGit.pythonInstalled && beforeGit.aptUtilsInstalled)) {
+    if (!(beforeGit.gitInstalled && beforeGit.aptUtilsInstalled)) {
       try {
         startGitOnDemandInstall();
         await waitUntil(() => !getGitOnDemandState().busy, 20 * 60 * 1000);
       } catch (err) {
-        console.error('[auto-provision] tahap apt-utils/git/python3 gagal:', err instanceof Error ? err.message : String(err));
+        console.error('[auto-provision] tahap apt-utils/git gagal:', err instanceof Error ? err.message : String(err));
       }
     }
     const afterGit = getGitOnDemandState();
-    console.log(`[auto-provision] tahap 1 selesai: git=${afterGit.gitInstalled} python3=${afterGit.pythonInstalled} apt-utils=${afterGit.aptUtilsInstalled}${afterGit.error ? ` error=${afterGit.error}` : ''}`);
-
-    const kasm = getKasmvncState();
-    if (!kasm.installing && !kasm.installed) {
-      try {
-        await startKasmvncInstall({
-          skipTunnel: process.env.KASMVNC_AUTO_TUNNEL !== '1',
-        });
-        await waitUntil(() => !getKasmvncState().installing, 30 * 60 * 1000);
-      } catch (err) {
-        console.error('[auto-provision] tahap KasmVNC/XFCE/Firefox gagal:', err instanceof Error ? err.message : String(err));
-      }
-    }
-    const afterKasm = getKasmvncState();
-    console.log(`[auto-provision] selesai (${reason}): desktop installed=${afterKasm.installed} phase=${afterKasm.phase}${afterKasm.error ? ` error=${afterKasm.error}` : ''}`);
+    console.log(`[auto-provision] tahap 1 selesai: git=${afterGit.gitInstalled} apt-utils=${afterGit.aptUtilsInstalled}${afterGit.error ? ` error=${afterGit.error}` : ''}`);
+    console.log(`[auto-provision] selesai (${reason}) — desktop tidak auto, pasang manual dari panel Desktop bila perlu`);
   } finally {
     autoProvisionRunning = false;
   }
@@ -1080,7 +1063,7 @@ async function startServer() {
     broadcastJson(allClients, { type: event, payload });
     if (event === 'vm:ready') {
       // Publish selesai (tarball selesai di-extract): langsung
-      // auto-provision apt-utils/git/python3 + desktop, tanpa klik.
+      // auto-provision restore DB/Firefox + apt-utils/git, tanpa klik.
       void autoProvisionVm('vm:ready').catch(() => { /* sudah dilog di dalam */ });
     }
   });
@@ -1274,7 +1257,7 @@ async function startServer() {
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Freeroot Terminal WebUI listening on http://0.0.0.0:${PORT}`);
     // VM yang sudah terpasang dari sesi sebelumnya: lengkapi yang
-    // belum ada (apt-utils/git/python3, lalu desktop) otomatis.
+    // belum ada (apt-utils/git) otomatis. Desktop tetap manual.
     void autoProvisionVm('server-start').catch(() => { /* sudah dilog di dalam */ });
 
     // Backup DB OpenCode berkala selama serve aktif (online SQLite
