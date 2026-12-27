@@ -420,7 +420,14 @@ function isGatedPath(pathname: string): boolean {
     pathname === '/api/auth/status' ||
     pathname === '/api/auth/login' ||
     pathname === '/api/auth/logout' ||
-    pathname === '/api/health'
+    pathname === '/api/health' ||
+    // VM install lifecycle boleh diakses sebelum login gate,
+    // supaya auto-install VM jalan meski masih di halaman login.
+    pathname === '/api/vm/status' ||
+    pathname === '/api/vm/script' ||
+    pathname === '/api/vm/install' ||
+    pathname === '/api/vm/cancel' ||
+    pathname === '/api/vm/engine'
   ) {
     return false;
   }
@@ -1349,6 +1356,12 @@ async function startServer() {
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Freeroot Terminal WebUI listening on http://0.0.0.0:${PORT}`);
+    // Auto-install VM saat server start meski belum login (login gate
+    // belum dilewati). Endpoint /api/vm/* install sudah dibuka kunci di
+    // isGatedPath, jadi UI bisa memantau/memicu instalasi dari layar login.
+    if (process.env.VM_AUTO_INSTALL !== '0' && !isVmInstalled()) {
+      void startVmInstall('ubuntu-22.04', 'auto');
+    }
     // VM yang sudah terpasang dari sesi sebelumnya: lengkapi yang
     // belum ada (apt-utils/git) otomatis. Desktop tetap manual.
     void autoProvisionVm('server-start').catch(() => { /* sudah dilog di dalam */ });
