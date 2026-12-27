@@ -22,7 +22,14 @@ const MAX_LOGS = 180;
 // profile archive tracked at its root, mirroring bangsawan02/kasmvnc
 // (scripts/backup-firefox.sh + firefox-profile.tar.gz at repo root).
 const HOST_ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-export const FIREFOX_BACKUP_FILE = path.join(HOST_ROOT_DIR, 'firefox-profile.tar.gz');
+function resolveFirefoxBackupPath(): string {
+  const envPath = (process.env.FIREFOX_BACKUP_FILE || '').trim();
+  if (envPath) {
+    return path.isAbsolute(envPath) ? envPath : path.join(HOST_ROOT_DIR, envPath);
+  }
+  return path.join(HOST_ROOT_DIR, 'firefox-profile.tar.gz');
+}
+export const FIREFOX_BACKUP_FILE = resolveFirefoxBackupPath();
 
 export type KasmvncPhase =
   | 'idle'
@@ -423,21 +430,35 @@ export function startFirefoxBackup(opts?: { push?: boolean }): KasmvncState {
   void (async () => {
     const code = await runHostScript(
       'backup-firefox.sh',
-      push ? [] : ['--backup-only'],
+      push ? ['--strict'] : ['--backup-only', '--strict'],
       { FREEROOT_DIR, FIREFOX_PROFILE_DIR: liveDir },
       'backup-firefox',
       600_000,
     );
     if (code === 0) {
       runtime.firefoxBackupLastAt = new Date().toISOString();
-      endFirefoxBackupAction(
-        true,
-        push
-          ? 'Backup Firefox selesai (arsip diperbarui, di-commit & dipush; bila repo bukan git checkout, arsip hanya tersimpan lokal).'
-          : 'Backup Firefox lokal selesai (tanpa commit/push).',
-      );
+      const joined = runtime.firefoxBackupOutput.join('\n');
+      let message: string;
+      if (!push) {
+        message = joined.includes('unchanged, nothing to do')
+          ? 'Backup Firefox lokal selesai (tidak ada perubahan dibanding arsip sebelumnya).'
+          : 'Backup Firefox lokal selesai (tanpa commit/push).';
+      } else if (joined.includes('pushed to origin/')) {
+        message = 'Backup Firefox selesai dan berhasil dipush ke remote.';
+      } else if (joined.includes('no staged changes')) {
+        message = 'Backup Firefox lokal sudah sama dengan arsip yang di-commit (tidak perlu push).';
+      } else if (joined.includes('no git checkout/binary')) {
+        message = 'Backup Firefox tersimpan LOKAL saja (workspace bukan git checkout — belum dipush ke remote).';
+      } else {
+        message = 'Backup Firefox selesai.';
+      }
+      endFirefoxBackupAction(true, message);
     } else {
-      endFirefoxBackupAction(false, `Backup Firefox gagal (kode keluar ${code}). Lihat output terakhir di panel Firefox.`);
+      const lastLine = runtime.firefoxBackupOutput[runtime.firefoxBackupOutput.length - 1];
+      endFirefoxBackupAction(
+        false,
+        `Backup Firefox gagal (kode keluar ${code})${lastLine ? `: ${lastLine}` : '.'}`,
+      );
     }
   })();
   return getKasmvncState();
@@ -458,7 +479,7 @@ export async function restoreFirefoxProfile(opts?: { force?: boolean }): Promise
   emitState();
   const code = await runHostScript(
     'restore-firefox.sh',
-    force ? ['--force'] : [],
+    force ? ['--force', '--strict'] : ['--strict'],
     {
       FREEROOT_DIR,
       FIREFOX_PROFILE_DIR: liveDir,
@@ -468,14 +489,26 @@ export async function restoreFirefoxProfile(opts?: { force?: boolean }): Promise
     180_000,
   );
   if (code === 0) {
-    endFirefoxBackupAction(
-      true,
-      force
-        ? 'Profil Firefox dipaksa pulih dari arsip; profil sebelumnya dipindah ke *.pre-restore-<timestamp>.'
-        : 'Restore selesai. Profil aktif yang sudah valid selalu dipertahankan (mode biasa).',
-    );
+    const joined = runtime.firefoxBackupOutput.join('\n');
+    const wasRestored = joined.includes(': restored ');
+    const keptExisting = joined.includes('live profile exists, keeping it');
+    let message: string;
+    if (wasRestored && force) {
+      message = 'Profil Firefox dipaksa pulih dari arsip; profil sebelumnya dipindah ke *.pre-restore-<timestamp>.';
+    } else if (wasRestored) {
+      message = 'Profil Firefox berhasil dipulihkan dari arsip.';
+    } else if (keptExisting) {
+      message = 'Profil aktif yang ada sudah valid dan dipertahankan. Gunakan "Paksa Pulihkan" untuk menimpa dari arsip.';
+    } else {
+      message = 'Restore selesai.';
+    }
+    endFirefoxBackupAction(true, message);
   } else {
-    endFirefoxBackupAction(false, `Restore Firefox gagal (kode keluar ${code}).`);
+    const lastLine = runtime.firefoxBackupOutput[runtime.firefoxBackupOutput.length - 1];
+    endFirefoxBackupAction(
+      false,
+      `Restore Firefox gagal (kode keluar ${code})${lastLine ? `: ${lastLine}` : '.'}`,
+    );
   }
   return getKasmvncState();
 }

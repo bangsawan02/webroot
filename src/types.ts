@@ -80,7 +80,10 @@ export interface OpencodeDbBackupState {
   archiveExists: boolean;
   archiveBytes: number;
   archiveUpdatedAt: string | null;
+  liveDbExists?: boolean;
   liveDbPath: string;
+  repoIsGit?: boolean;
+  hasGhToken?: boolean;
   busy: boolean;
   action: 'backup' | 'restore' | null;
   lastResult: string | null;

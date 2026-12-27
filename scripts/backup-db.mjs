@@ -36,7 +36,12 @@ if (path.resolve(destDb) === path.resolve(srcDb)) fail("backup destination is th
 mkdirSync(path.dirname(destDb), { recursive: true });
 const tmpDb = `${destDb}.tmp.${process.pid}`;
 try {
-  const src = new DatabaseSync(srcDb);
+  let src;
+  try {
+    src = new DatabaseSync(srcDb, { readOnly: true });
+  } catch {
+    src = new DatabaseSync(srcDb);
+  }
   try {
     src.exec(`VACUUM INTO '${tmpDb.replaceAll("'", "''")}'`);
   } finally {
@@ -46,6 +51,9 @@ try {
   let row;
   try {
     row = check.prepare("PRAGMA integrity_check").get();
+    if (row && row.integrity_check === "ok") {
+      check.prepare("SELECT count(*) AS c FROM sqlite_master").get();
+    }
   } finally {
     check.close();
   }

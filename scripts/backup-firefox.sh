@@ -58,7 +58,13 @@ export GIT_TERMINAL_PROMPT=0
 unset LD_LIBRARY_PATH 2>/dev/null || true
 
 backup_only=0
-[ "${1:-}" = "--backup-only" ] && backup_only=1
+strict=0
+for arg in "$@"; do
+  case "$arg" in
+    --backup-only) backup_only=1 ;;
+    --strict) strict=1 ;;
+  esac
+done
 
 script_dir="$(CDPATH= cd -- "$(dirname "$0")" 2>/dev/null && pwd)"
 repo_root="$(CDPATH= cd -- "$script_dir/.." 2>/dev/null && pwd)"
@@ -77,9 +83,10 @@ fi
 # Native backup-tool (assets/native/) for optional archive
 # encryption; BACKUP_NATIVE_BIN overrides the bundled choice.
 native_tool=""
+native_tool_tmp=""
 resolve_native_tool() {
   cand=""
-  if [ -n "${BACKUP_NATIVE_BIN:-}" ] && [ -x "$BACKUP_NATIVE_BIN" ]; then
+  if [ -n "${BACKUP_NATIVE_BIN:-}" ] && [ -f "$BACKUP_NATIVE_BIN" ]; then
     cand="$BACKUP_NATIVE_BIN"
   else
     case "$(uname -m 2>/dev/null || echo unknown)" in
@@ -87,9 +94,23 @@ resolve_native_tool() {
       aarch64|arm64) cand="$repo_root/assets/native/backup-tool-arm64" ;;
     esac
   fi
-  if [ -n "$cand" ] && [ -x "$cand" ] && "$cand" version >/dev/null 2>&1; then
+  [ -n "$cand" ] && [ -f "$cand" ] || return 1
+  if [ ! -x "$cand" ]; then
+    chmod +x "$cand" 2>/dev/null || true
+  fi
+  if [ ! -x "$cand" ] && [ -r "$cand" ]; then
+    native_tool_tmp="$(mktemp "${TMPDIR:-/tmp}/backup-tool.XXXXXX" 2>/dev/null || true)"
+    if [ -n "$native_tool_tmp" ] && cp "$cand" "$native_tool_tmp" 2>/dev/null && chmod +x "$native_tool_tmp" 2>/dev/null; then
+      cand="$native_tool_tmp"
+    fi
+  fi
+  if [ -x "$cand" ] && "$cand" version >/dev/null 2>&1; then
     native_tool="$cand"
     return 0
+  fi
+  if [ -n "$native_tool_tmp" ]; then
+    rm -f "$native_tool_tmp" 2>/dev/null || true
+    native_tool_tmp=""
   fi
   return 1
 }
@@ -135,6 +156,7 @@ else
 fi
 if [ -z "$src_db" ]; then
   echo "[backup-firefox] no Firefox profile found (no profiles.ini), skipping"
+  [ "$strict" = "1" ] && exit 1
   exit 0
 fi
 
@@ -144,6 +166,7 @@ stage_dir=""
 cleanup() {
   rm -f "$tmp_archive"
   [ -n "$stage_dir" ] && rm -rf "$stage_dir"
+  [ -n "$native_tool_tmp" ] && rm -f "$native_tool_tmp" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
 
@@ -281,7 +304,28 @@ else
   # are skipped, so DBs restore to their last checkpointed state).
   src_base="$(basename "$src_db")"
   src_parent="$(dirname "$src_db")"
-  if ! tar --sort=name --owner=0 --group=0 --numeric-owner \
+  if [ "$src_base" = "firefox" ]; then
+    tar_transform_arg=""
+  else
+    tar_transform_arg="--transform=s|^${src_base}|firefox|"
+  fi
+  if [ -n "$tar_transform_arg" ]; then
+    tar --sort=name --owner=0 --group=0 --numeric-owner \
+      --mtime='UTC 2000-01-01' --warning=no-file-changed \
+      "$tar_transform_arg" \
+      --exclude='.parentlock' --exclude='lock' \
+      --exclude='*-wal' --exclude='*-shm' --exclude='*-journal' \
+      --exclude='security_state' --exclude='gmp-gmpopenh264' \
+      --exclude='gmp-widevinecdm' --exclude='cache2' \
+      --exclude='startupCache' --exclude='shader-cache' \
+      --exclude='minidumps' --exclude='crashes' \
+      --exclude='storage/temporary' \
+      -czf "$tmp_archive" -C "$src_parent" "$src_base" || {
+        echo "[backup-firefox] tar fallback failed" >&2
+        failed=1
+      }
+  else
+    tar --sort=name --owner=0 --group=0 --numeric-owner \
       --mtime='UTC 2000-01-01' --warning=no-file-changed \
       --exclude='.parentlock' --exclude='lock' \
       --exclude='*-wal' --exclude='*-shm' --exclude='*-journal' \
@@ -290,9 +334,10 @@ else
       --exclude='startupCache' --exclude='shader-cache' \
       --exclude='minidumps' --exclude='crashes' \
       --exclude='storage/temporary' \
-      -czf "$tmp_archive" -C "$src_parent" "$src_base"; then
-    echo "[backup-firefox] tar fallback failed" >&2
-    failed=1
+      -czf "$tmp_archive" -C "$src_parent" "$src_base" || {
+        echo "[backup-firefox] tar fallback failed" >&2
+        failed=1
+      }
   fi
 fi
 [ "$failed" != "0" ] && exit 1
@@ -347,7 +392,7 @@ if ! git -C "$repo_root" config user.email >/dev/null 2>&1; then
 fi
 
 git -C "$repo_root" add -- "$dest_rel"
-if git -C "$repo_root" diff --cached --quiet; then
+if git -C "$repo_root" diff --cached --quiet -- "$dest_rel"; then
   echo "[backup-firefox] no staged changes after add, skipping commit"
   exit 0
 fi
@@ -358,10 +403,13 @@ if ! git -C "$repo_root" commit -m "$msg" --only -- "$dest_rel" >/dev/null; then
 fi
 echo "[backup-firefox] committed: $msg"
 
-branch="${FIREFOX_BACKUP_BRANCH:-${OPENCODE_DB_BACKUP_BRANCH:-}}"
-if [ -z "$branch" ]; then
-  branch="$(git -C "$repo_root" rev-parse --abbrev-ref HEAD 2>/dev/null || echo main)"
-  [ "$branch" = "HEAD" ] && branch="main"
+current_branch="$(git -C "$repo_root" rev-parse --abbrev-ref HEAD 2>/dev/null || echo main)"
+[ "$current_branch" = "HEAD" ] && current_branch="main"
+branch="${FIREFOX_BACKUP_BRANCH:-$current_branch}"
+orphan_db_branch="${OPENCODE_DB_BACKUP_BRANCH:-db-backup}"
+if [ "$branch" = "$orphan_db_branch" ] && [ "$branch" != "$current_branch" ]; then
+  echo "[backup-firefox] refusing to push Firefox archive to orphan DB backup branch '$orphan_db_branch'; set FIREFOX_BACKUP_BRANCH" >&2
+  exit 1
 fi
 remote_url="$(git -C "$repo_root" remote get-url origin 2>/dev/null || true)"
 timeout_cmd=""
@@ -382,12 +430,12 @@ do_pull_rebase() {
   case "$remote_url" in
     https://github.com/*)
       if [ -n "${GH_TOKEN:-}" ] || [ -n "${GITHUB_TOKEN:-}" ]; then
-        $timeout_cmd git -C "$repo_root" -c credential.helper='!f() { echo username=x-access-token; echo password=${GH_TOKEN:-$GITHUB_TOKEN}; }; f' pull --rebase origin "$branch"
+        $timeout_cmd git -C "$repo_root" -c credential.helper='!f() { echo username=x-access-token; echo password=${GH_TOKEN:-$GITHUB_TOKEN}; }; f' pull --rebase --autostash origin "$branch"
         return $?
       fi
       ;;
   esac
-  $timeout_cmd git -C "$repo_root" pull --rebase origin "$branch"
+  $timeout_cmd git -C "$repo_root" pull --rebase --autostash origin "$branch"
 }
 
 if do_push; then

@@ -5,6 +5,8 @@ import {
   Download,
   Eraser,
   ExternalLink,
+  Eye,
+  EyeOff,
   FolderOpen,
   GitBranch,
   Globe,
@@ -64,6 +66,7 @@ export default function App() {
   const [status, setStatus] = useState<VmStatus | null>(null);
   const [authState, setAuthState] = useState<AppAuthState | null>(null);
   const [loginPass, setLoginPass] = useState('');
+  const [loginShowPass, setLoginShowPass] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loginBusy, setLoginBusy] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
@@ -162,7 +165,7 @@ export default function App() {
   // dan belum login, seluruh UI diganti layar login di bawah.
   useEffect(() => {
     let disposed = false;
-    fetch('/api/auth/status')
+    fetch('/api/auth/status', { credentials: 'same-origin' })
       .then(async (res) => (res.ok ? ((await res.json()) as AppAuthState) : null))
       .then((data) => {
         if (!disposed) setAuthState(data || { enabled: false, authenticated: true });
@@ -182,11 +185,17 @@ export default function App() {
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: loginPass }),
+        body: JSON.stringify({ password: loginPass.trim() }),
       });
       const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) throw new Error(data.error || 'Gagal masuk.');
+      const verifyRes = await fetch('/api/auth/status', { credentials: 'same-origin', cache: 'no-store' });
+      const verifyData = verifyRes.ok ? ((await verifyRes.json().catch(() => null)) as AppAuthState | null) : null;
+      if (verifyData && verifyData.enabled && !verifyData.authenticated) {
+        throw new Error('Password benar, tetapi browser memblokir cookie sesi di dalam iframe. Buka aplikasi di tab baru.');
+      }
       window.location.reload();
     } catch (err) {
       setLoginError(err instanceof Error ? err.message : 'Gagal masuk.');
@@ -196,7 +205,7 @@ export default function App() {
 
   const handleLogout = async () => {
     try {
-      await fetch('/api/auth/logout', { method: 'POST' });
+      await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
     } catch {
       // abaikan — reload tetap membersihkan sesi UI
     }
@@ -445,14 +454,21 @@ export default function App() {
     }
   };
 
-  const handleRestoreOpencodeDb = async () => {
-    if (!window.confirm('Pulihkan DB OpenCode dari arsip opencode.db.bak? Serve harus berhenti; DB live yang sudah valid dipertahankan.')) {
+  const handleRestoreOpencodeDb = async (force = false) => {
+    const message = force
+      ? 'Paksa pulihkan DB OpenCode dari arsip opencode.db.bak? DB aktif saat ini TIDAK dihapus — dipindah ke *.pre-restore-<timestamp>. Serve harus berhenti.'
+      : 'Pulihkan DB OpenCode dari arsip opencode.db.bak? Serve harus berhenti; DB live yang sudah valid dipertahankan.';
+    if (!window.confirm(message)) {
       return;
     }
     setActionError(null);
     setOpencodeServerBusy(true);
     try {
-      const res = await fetch('/api/vm/opencode/db-restore', { method: 'POST' });
+      const res = await fetch('/api/vm/opencode/db-restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force }),
+      });
       const data = (await res.json()) as { opencodeDb?: OpencodeDbBackupState; error?: string };
       if (!res.ok) throw new Error(data.error || 'Gagal memulihkan DB OpenCode.');
       if (data.opencodeDb) {
@@ -904,20 +920,34 @@ export default function App() {
               Aplikasi ini public. Masukkan password untuk membuka terminal, desktop, dan file VM.
             </p>
           </div>
-          <input
-            type="password"
-            value={loginPass}
-            onChange={(e) => setLoginPass(e.target.value)}
-            placeholder="Password"
-            autoFocus
-            className="w-full px-3 py-2 rounded-md bg-[#090C10] border border-slate-800 text-sm text-slate-100 focus:outline-none focus:border-emerald-500/70"
-          />
+          <div className="relative">
+            <input
+              type={loginShowPass ? 'text' : 'password'}
+              value={loginPass}
+              onChange={(e) => setLoginPass(e.target.value)}
+              placeholder="Password"
+              autoComplete="current-password"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              autoFocus
+              className="w-full pl-3 pr-10 py-2 rounded-md bg-[#090C10] border border-slate-800 text-sm text-slate-100 focus:outline-none focus:border-emerald-500/70"
+            />
+            <button
+              type="button"
+              onClick={() => setLoginShowPass((v) => !v)}
+              aria-label={loginShowPass ? 'Sembunyikan password' : 'Tampilkan password'}
+              className="absolute inset-y-0 right-0 px-3 flex items-center text-slate-400 hover:text-slate-200 cursor-pointer"
+            >
+              {loginShowPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+            </button>
+          </div>
           {loginError && (
             <div className="rounded-md border border-red-900/70 bg-red-950/40 px-3 py-2 text-xs text-red-300">{loginError}</div>
           )}
           <button
             type="submit"
-            disabled={loginBusy || !loginPass}
+            disabled={loginBusy || !loginPass.trim()}
             className="w-full py-2 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-sm font-medium text-white transition-colors cursor-pointer"
           >
             {loginBusy ? 'Memeriksa...' : 'Masuk'}
@@ -1754,7 +1784,7 @@ export default function App() {
                 onStopServer={() => void handleStopOpencodeServer()}
                 onRestartServer={(scope) => void handleRestartOpencodeServer(scope)}
                 onDbBackup={() => void handleBackupOpencodeDb()}
-                onDbRestore={() => void handleRestoreOpencodeDb()}
+                onDbRestore={(force) => void handleRestoreOpencodeDb(force)}
                 onSwitchToTerminal={() => setViewMode('terminal')}
               />
 

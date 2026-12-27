@@ -120,9 +120,19 @@ note_changed() {
 # over python3/node fallbacks when it runs on this architecture.
 # BACKUP_NATIVE_BIN overrides the bundled choice (testing/custom).
 native_tool=""
+native_tool_tmp=""
+cleanup_tmp=""
+cleanup_all() {
+  if [ -n "$cleanup_tmp" ]; then
+    for _f in $cleanup_tmp; do rm -f "$_f" 2>/dev/null || true; done
+  fi
+  [ -n "$native_tool_tmp" ] && rm -f "$native_tool_tmp" 2>/dev/null || true
+}
+trap cleanup_all EXIT INT TERM
+
 resolve_native_tool() {
   cand=""
-  if [ -n "${BACKUP_NATIVE_BIN:-}" ] && [ -x "$BACKUP_NATIVE_BIN" ]; then
+  if [ -n "${BACKUP_NATIVE_BIN:-}" ] && [ -f "$BACKUP_NATIVE_BIN" ]; then
     cand="$BACKUP_NATIVE_BIN"
   else
     case "$(uname -m 2>/dev/null || echo unknown)" in
@@ -130,9 +140,23 @@ resolve_native_tool() {
       aarch64|arm64) cand="$repo_root/assets/native/backup-tool-arm64" ;;
     esac
   fi
-  if [ -n "$cand" ] && [ -x "$cand" ] && "$cand" version >/dev/null 2>&1; then
+  [ -n "$cand" ] && [ -f "$cand" ] || return 1
+  if [ ! -x "$cand" ]; then
+    chmod +x "$cand" 2>/dev/null || true
+  fi
+  if [ ! -x "$cand" ] && [ -r "$cand" ]; then
+    native_tool_tmp="$(mktemp "${TMPDIR:-/tmp}/backup-tool.XXXXXX" 2>/dev/null || true)"
+    if [ -n "$native_tool_tmp" ] && cp "$cand" "$native_tool_tmp" 2>/dev/null && chmod +x "$native_tool_tmp" 2>/dev/null; then
+      cand="$native_tool_tmp"
+    fi
+  fi
+  if [ -x "$cand" ] && "$cand" version >/dev/null 2>&1; then
     native_tool="$cand"
     return 0
+  fi
+  if [ -n "$native_tool_tmp" ]; then
+    rm -f "$native_tool_tmp" 2>/dev/null || true
+    native_tool_tmp=""
   fi
   return 1
 }
@@ -159,31 +183,24 @@ backup_one() {
     fi
   fi
 
+  mkdir -p "$(dirname "$dest")" 2>/dev/null || true
+  tmp="$dest.tmp.$$"
+  cleanup_tmp="$cleanup_tmp $tmp"
+  bk_ok=0
+  bk_method=""
+
   if [ -n "$native_tool" ]; then
-    tmp="$dest.tmp.$$"
-    trap 'rm -f "$tmp"' EXIT INT TERM
-    if ! "$native_tool" sqlite-backup "$src_db" "$tmp"; then
-      echo "[backup-db] $label: native SQLite backup failed" >&2
-      failed=1
-      trap - EXIT INT TERM
-      rm -f "$tmp"
-      return 0
-    fi
-    chmod 600 "$tmp" 2>/dev/null || true
-    if [ -f "$dest" ] && cmp -s "$tmp" "$dest"; then
-      echo "[backup-db] $label: unchanged, nothing to do"
-      note_changed "$dest"
+    if "$native_tool" sqlite-backup "$src_db" "$tmp"; then
+      bk_ok=1
+      bk_method=" (native backup-tool)"
     else
-      mv "$tmp" "$dest"
-      echo "[backup-db] $label: backed up $src_db -> $dest ($(du -h "$dest" | cut -f1)) (native backup-tool)"
-      note_changed "$dest"
+      echo "[backup-db] $label: native SQLite backup failed, trying fallback" >&2
+      rm -f "$tmp"
     fi
-    trap - EXIT INT TERM
-    rm -f "$tmp"
-  elif command -v python3 >/dev/null 2>&1; then
-    tmp="$dest.tmp.$$"
-    trap 'rm -f "$tmp"' EXIT INT TERM
-    if ! python3 - "$src_db" "$tmp" <<'PY'
+  fi
+
+  if [ "$bk_ok" != "1" ] && command -v python3 >/dev/null 2>&1; then
+    if python3 - "$src_db" "$tmp" <<'PY'
 import sqlite3
 import sys
 
@@ -200,37 +217,43 @@ finally:
     source.close()
 PY
     then
-      echo "[backup-db] $label: SQLite backup failed" >&2
-      failed=1
-      trap - EXIT INT TERM
+      bk_ok=1
+      bk_method=" (python3 sqlite3)"
+    else
+      echo "[backup-db] $label: python3 SQLite backup failed, trying fallback" >&2
       rm -f "$tmp"
-      return 0
     fi
+  fi
+
+  if [ "$bk_ok" != "1" ] && command -v node >/dev/null 2>&1 && [ -f "$script_dir/backup-db.mjs" ]; then
+    if OPENCODE_DB="$src_db" OPENCODE_DB_BACKUP_FILE="$dest" node "$script_dir/backup-db.mjs"; then
+      bk_ok=2
+      bk_method=" (node:sqlite)"
+      note_changed "$dest"
+    else
+      echo "[backup-db] $label: node sqlite backup failed" >&2
+    fi
+  fi
+
+  if [ "$bk_ok" = "0" ]; then
+    echo "[backup-db] $label: SQLite backup failed (native backup-tool, python3, and node fallbacks unavailable or failed)" >&2
+    failed=1
+    rm -f "$tmp"
+    return 0
+  elif [ "$bk_ok" = "1" ]; then
     chmod 600 "$tmp" 2>/dev/null || true
     if [ -f "$dest" ] && cmp -s "$tmp" "$dest"; then
       echo "[backup-db] $label: unchanged, nothing to do"
       # Still record it: the file may exist on disk yet be untracked in git
-      # (e.g. created by an earlier --backup-only run). The commit step's
-      # diff --cached check below suppresses the commit when truly unchanged
-      # and already tracked.
+      # (e.g. created by an earlier --backup-only run). The remote check
+      # below suppresses the commit when truly unchanged.
       note_changed "$dest"
     else
       mv "$tmp" "$dest"
-      echo "[backup-db] $label: backed up $src_db -> $dest ($(du -h "$dest" | cut -f1))"
+      echo "[backup-db] $label: backed up $src_db -> $dest ($(du -h "$dest" | cut -f1))$bk_method"
       note_changed "$dest"
     fi
-    trap - EXIT INT TERM
     rm -f "$tmp"
-  elif command -v node >/dev/null 2>&1 && [ -f "$script_dir/backup-db.mjs" ]; then
-    if ! OPENCODE_DB="$src_db" OPENCODE_DB_BACKUP_FILE="$dest" node "$script_dir/backup-db.mjs"; then
-      echo "[backup-db] $label: node sqlite backup failed" >&2
-      failed=1
-      return 0
-    fi
-    note_changed "$dest"
-  else
-    echo "[backup-db] $label: neither native backup-tool, python3 nor node available, cannot do online SQLite backup" >&2
-    failed=1
   fi
 
   # Optional encryption of the finished archive (native tool only).
@@ -240,6 +263,7 @@ PY
   # applies downstream (by design — every encrypted run is a new file).
   if [ "${BACKUP_ENCRYPTION:-0}" = "1" ] && [ "$failed" = "0" ] && [ -f "$dest" ]; then
     enc_tmp="$dest.enc.tmp.$$"
+    cleanup_tmp="$cleanup_tmp $enc_tmp"
     if "$native_tool" encrypt "$dest" "$enc_tmp"; then
       mv "$enc_tmp" "$dest"
       chmod 600 "$dest" 2>/dev/null || true
@@ -255,10 +279,10 @@ PY
   fi
 }
 
-if [ -n "${OPENCODE_DB:-}" ] || [ -n "${OPENCODE_DB_BACKUP_FILE:-}" ]; then
+if [ -n "${OPENCODE_DB:-}" ]; then
   backup_one "db" \
-    "${OPENCODE_DB:-${HOME:-/root}/.local/share/opencode/opencode.db}" \
-    "${OPENCODE_DB_BACKUP_FILE:-$repo_root/opencode.db.bak}"
+    "$OPENCODE_DB" \
+    "${OPENCODE_DB_BACKUP_FILE:-${OPENCODE_LOKAL_DB_BAK:-$repo_root/opencode.db.bak}}"
 else
   lokal_live="${OPENCODE_LOKAL_DB:-}"
   if [ -z "$lokal_live" ]; then
@@ -294,7 +318,7 @@ else
   fi
   backup_one "lokal" \
     "$lokal_live" \
-    "${OPENCODE_LOKAL_DB_BAK:-$repo_root/opencode.db.bak}"
+    "${OPENCODE_LOKAL_DB_BAK:-${OPENCODE_DB_BACKUP_FILE:-$repo_root/opencode.db.bak}}"
 fi
 
 [ "$backup_only" = "1" ] && exit "$failed"
@@ -325,6 +349,17 @@ if ! git -C "$repo_root" config user.email >/dev/null 2>&1; then
 fi
 
 backup_branch="${OPENCODE_DB_BACKUP_BRANCH:-db-backup}"
+current_branch="$(git -C "$repo_root" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+case "$backup_branch" in
+  main|master|HEAD|"")
+    echo "[backup-db] refusing to orphan force-push to protected branch '$backup_branch'; set OPENCODE_DB_BACKUP_BRANCH=db-backup" >&2
+    exit 1
+    ;;
+esac
+if [ -n "$current_branch" ] && [ "$current_branch" != "HEAD" ] && [ "$backup_branch" = "$current_branch" ]; then
+  echo "[backup-db] refusing to orphan force-push to currently checked-out branch '$backup_branch'; use a dedicated orphan branch (e.g. db-backup)" >&2
+  exit 1
+fi
 remote_url="$(git -C "$repo_root" remote get-url origin 2>/dev/null || true)"
 timeout_cmd=""
 command -v timeout >/dev/null 2>&1 && timeout_cmd="timeout 120"
@@ -349,7 +384,8 @@ if git_fetch_backup; then
 fi
 unchanged=1
 for rel in $dest_rels; do
-  remote_sha="$(git -C "$repo_root" ls-tree "$remote_tree" -- "$rel" 2>/dev/null | awk '{print $3}')"
+  remote_sha=""
+  [ -n "$remote_tree" ] && remote_sha="$(git -C "$repo_root" ls-tree "$remote_tree" -- "$rel" 2>/dev/null | awk '{print $3}')"
   local_sha="$(git -C "$repo_root" hash-object "$repo_root/$rel" 2>/dev/null || true)"
   if [ -z "$remote_sha" ] || [ "$remote_sha" != "$local_sha" ]; then unchanged=0; fi
 done

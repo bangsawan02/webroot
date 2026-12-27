@@ -383,7 +383,9 @@ const appSessions = new Map<string, number>();
 const loginAttempts = new Map<string, { count: number; lockedUntil: number }>();
 
 function appPassword(): string {
-  return (process.env.APP_PASSWORD || process.env.KASMVNC_PASSWORD || '').trim();
+  const primary = (process.env.APP_PASSWORD || '').trim();
+  if (primary) return primary;
+  return (process.env.KASMVNC_PASSWORD || '').trim();
 }
 
 function appGateEnabled(): boolean {
@@ -626,16 +628,28 @@ async function startServer() {
   app.use(express.json({ limit: '36mb' }));
 
   // Login gate sesi (public; dikecualikan dari requireAppAuth di atas)
+  const isSecureRequest = (req: express.Request): boolean =>
+    req.secure || String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
+  const sessionCookieAttrs = (req: express.Request, maxAgeSec: number): string => {
+    const secure = isSecureRequest(req);
+    const sameSite = secure ? 'SameSite=None; Secure; Partitioned' : 'SameSite=Lax';
+    return `HttpOnly; Path=/; Max-Age=${maxAgeSec}; ${sameSite}`;
+  };
+
   app.get('/api/auth/status', (req, res) => {
     const enabled = appGateEnabled();
     res.json({ enabled, authenticated: !enabled || hasValidAppSession(req) });
   });
   app.post('/api/auth/login', (req, res) => {
+    if (!isSameOrigin(req)) {
+      res.status(403).json({ error: 'Origin tidak diizinkan.' });
+      return;
+    }
     if (!appGateEnabled()) {
       res.json({ ok: true, enabled: false, authenticated: true });
       return;
     }
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
     const attemptKey = req.ip || req.socket?.remoteAddress || 'unknown';
     const now0 = Date.now();
     const attempt = loginAttempts.get(attemptKey);
@@ -662,17 +676,20 @@ async function startServer() {
     }
     const token = crypto.randomBytes(32).toString('hex');
     appSessions.set(token, now + APP_SESSION_TTL_MS);
-    const secure = req.secure || String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
     res.setHeader(
       'Set-Cookie',
-      `${APP_SESSION_COOKIE}=${token}; HttpOnly; Path=/; Max-Age=${Math.floor(APP_SESSION_TTL_MS / 1000)}; SameSite=Lax${secure ? '; Secure' : ''}`,
+      `${APP_SESSION_COOKIE}=${token}; ${sessionCookieAttrs(req, Math.floor(APP_SESSION_TTL_MS / 1000))}`,
     );
     res.json({ ok: true, enabled: true, authenticated: true });
   });
   app.post('/api/auth/logout', (req, res) => {
+    if (!isSameOrigin(req)) {
+      res.status(403).json({ error: 'Origin tidak diizinkan.' });
+      return;
+    }
     const token = parseCookies(req)[APP_SESSION_COOKIE] || '';
     if (token) appSessions.delete(token);
-    res.setHeader('Set-Cookie', `${APP_SESSION_COOKIE}=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax`);
+    res.setHeader('Set-Cookie', `${APP_SESSION_COOKIE}=; ${sessionCookieAttrs(req, 0)}`);
     res.json({ ok: true });
   });
 
@@ -823,11 +840,13 @@ async function startServer() {
     }
   });
 
-  app.post('/api/vm/opencode/db-restore', async (_req, res) => {
+  app.post('/api/vm/opencode/db-restore', async (req, res) => {
     try {
       const serverNow = getOpencodeServerState();
+      const force = Boolean(req.body?.force);
       const dbState = await restoreOpencodeDb({
         serveRunning: serverNow.status === 'running' || serverNow.status === 'starting',
+        force,
       });
       res.json({ ok: true, opencodeDb: dbState });
     } catch (err) {

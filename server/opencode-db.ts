@@ -36,7 +36,10 @@ export interface OpencodeDbBackupState {
   archiveExists: boolean;
   archiveBytes: number;
   archiveUpdatedAt: string | null;
+  liveDbExists: boolean;
   liveDbPath: string;
+  repoIsGit: boolean;
+  hasGhToken: boolean;
   busy: boolean;
   action: OpencodeDbAction | null;
   lastResult: string | null;
@@ -107,11 +110,20 @@ export function getOpencodeDbState(): OpencodeDbBackupState {
   } catch {
     // no archive yet
   }
+  let liveDbExists = false;
+  try {
+    liveDbExists = fs.statSync(liveDbHostPath()).size > 0;
+  } catch {
+    // no live DB yet
+  }
   return {
     archiveExists,
     archiveBytes,
     archiveUpdatedAt,
+    liveDbExists,
     liveDbPath: liveDbDisplayPath(),
+    repoIsGit: fs.existsSync(path.join(HOST_ROOT_DIR, '.git')),
+    hasGhToken: Boolean(process.env.GH_TOKEN || process.env.GITHUB_TOKEN),
     busy: runtime.busy,
     action: runtime.action,
     lastResult: runtime.lastResult,
@@ -127,7 +139,13 @@ function assertIdle(): void {
   }
 }
 
-function runHostScript(scriptName: string, args: string[], label: string, timeoutMs: number): Promise<number> {
+function runHostScript(
+  scriptName: string,
+  args: string[],
+  label: string,
+  timeoutMs: number,
+  extraEnv?: Record<string, string>,
+): Promise<number> {
   const scriptPath = path.join(HOST_ROOT_DIR, 'scripts', scriptName);
   runtime.output = [];
   return new Promise((resolve) => {
@@ -141,7 +159,7 @@ function runHostScript(scriptName: string, args: string[], label: string, timeou
     try {
       proc = spawn('sh', [scriptPath, ...args], {
         cwd: HOST_ROOT_DIR,
-        env: { ...process.env, FREEROOT_DIR },
+        env: { ...process.env, FREEROOT_DIR, ...extraEnv },
         stdio: ['ignore', 'pipe', 'pipe'],
       });
     } catch (err) {
@@ -219,20 +237,34 @@ export function startOpencodeDbBackup(opts?: { push?: boolean }): OpencodeDbBack
     const code = await runHostScript('backup-db.sh', push ? [] : ['--backup-only'], 'backup-db', 600_000);
     if (code === 0) {
       runtime.lastBackupAt = new Date().toISOString();
-      endAction(
-        true,
-        push
-          ? 'Backup DB OpenCode selesai (arsip diperbarui, di-commit & dipush; bila repo bukan git checkout, arsip hanya tersimpan lokal).'
-          : 'Backup DB OpenCode lokal selesai (tanpa commit/push).',
-      );
+      const joined = runtime.output.join('\n');
+      let message: string;
+      if (!push) {
+        message = joined.includes('unchanged, nothing to do')
+          ? 'Backup DB lokal selesai (tidak ada perubahan dibanding arsip sebelumnya).'
+          : 'Backup DB OpenCode lokal selesai (tanpa commit/push).';
+      } else if (joined.includes('pushed to origin/')) {
+        message = 'Backup DB OpenCode selesai dan berhasil dipush ke remote.';
+      } else if (joined.includes('already up to date')) {
+        message = 'Backup DB lokal sudah sama dengan arsip di remote (tidak perlu push).';
+      } else if (joined.includes('no git checkout/binary')) {
+        message = 'Backup DB tersimpan LOKAL saja (workspace bukan git checkout — belum dipush ke remote).';
+      } else {
+        message = 'Backup DB OpenCode selesai.';
+      }
+      endAction(true, message);
     } else {
-      endAction(false, `Backup DB OpenCode gagal (kode keluar ${code}). Lihat output terakhir di panel OpenCode.`);
+      const lastLine = runtime.output[runtime.output.length - 1];
+      endAction(
+        false,
+        `Backup DB OpenCode gagal (kode keluar ${code})${lastLine ? `: ${lastLine}` : '.'}`,
+      );
     }
   })();
   return getOpencodeDbState();
 }
 
-export async function restoreOpencodeDb(opts?: { serveRunning?: boolean }): Promise<OpencodeDbBackupState> {
+export async function restoreOpencodeDb(opts?: { serveRunning?: boolean; force?: boolean }): Promise<OpencodeDbBackupState> {
   assertIdle();
   if (opts?.serveRunning) {
     throw new Error('Hentikan opencode serve terlebih dahulu sebelum memulihkan DB.');
@@ -240,13 +272,39 @@ export async function restoreOpencodeDb(opts?: { serveRunning?: boolean }): Prom
   if (!fs.existsSync(OPENCODE_DB_BACKUP_FILE)) {
     throw new Error('Belum ada arsip backup (opencode.db.bak). Buat backup terlebih dahulu.');
   }
+  const force = Boolean(opts?.force);
   beginAction('restore');
-  console.log('[opencode-db] Restore DB OpenCode dimulai...');
-  const code = await runHostScript('restore-db.sh', [], 'restore-db', 180_000);
+  console.log(`[opencode-db] Restore DB OpenCode dimulai${force ? ' (PAKSA, DB lama dipindah ke *.pre-restore-*)' : ''}...`);
+  const extraEnv: Record<string, string> = {};
+  if (isVmInstalled() && !process.env.OPENCODE_LOKAL_DB) {
+    extraEnv.OPENCODE_LOKAL_DB = liveDbHostPath();
+  }
+  if (force) {
+    extraEnv.OPENCODE_DB_RESTORE_FORCE = '1';
+  }
+  const args = ['--strict', ...(force ? ['--force'] : [])];
+  const code = await runHostScript('restore-db.sh', args, 'restore-db', 180_000, extraEnv);
   if (code === 0) {
-    endAction(true, 'Restore selesai. DB live yang sudah valid selalu dipertahankan; yang hilang/rusak diganti dari arsip.');
+    const joined = runtime.output.join('\n');
+    const wasRestored = joined.includes(': restored ');
+    const keptExisting = joined.includes('live DB exists, keeping it');
+    let message: string;
+    if (wasRestored && force) {
+      message = 'DB OpenCode dipaksa pulih dari arsip; DB sebelumnya dipindah ke *.pre-restore-<timestamp>.';
+    } else if (wasRestored) {
+      message = 'DB OpenCode berhasil dipulihkan dari arsip.';
+    } else if (keptExisting) {
+      message = 'DB live yang ada sudah valid dan dipertahankan. Gunakan "Paksa Restore" untuk menimpa dari arsip.';
+    } else {
+      message = 'Restore selesai.';
+    }
+    endAction(true, message);
   } else {
-    endAction(false, `Restore DB OpenCode gagal (kode keluar ${code}).`);
+    const lastLine = runtime.output[runtime.output.length - 1];
+    endAction(
+      false,
+      `Restore DB OpenCode gagal (kode keluar ${code})${lastLine ? `: ${lastLine}` : '.'}`,
+    );
   }
   return getOpencodeDbState();
 }

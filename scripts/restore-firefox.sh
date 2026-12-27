@@ -37,7 +37,13 @@ set -u
 unset LD_LIBRARY_PATH 2>/dev/null || true
 
 force=0
-[ "${1:-}" = "--force" ] && force=1
+strict=0
+for arg in "$@"; do
+  case "$arg" in
+    --force) force=1 ;;
+    --strict) strict=1 ;;
+  esac
+done
 [ "${FIREFOX_RESTORE_FORCE:-}" = "1" ] && force=1
 
 script_dir="$(CDPATH= cd -- "$(dirname "$0")" 2>/dev/null && pwd)"
@@ -46,9 +52,11 @@ repo_root="$(CDPATH= cd -- "$script_dir/.." 2>/dev/null && pwd)"
 # Native backup-tool (assets/native/) for decrypting encrypted
 # archives; BACKUP_NATIVE_BIN overrides the bundled choice.
 native_tool=""
+native_tool_tmp=""
+trap '[ -n "$native_tool_tmp" ] && rm -f "$native_tool_tmp" 2>/dev/null || true' EXIT INT TERM
 resolve_native_tool() {
   cand=""
-  if [ -n "${BACKUP_NATIVE_BIN:-}" ] && [ -x "$BACKUP_NATIVE_BIN" ]; then
+  if [ -n "${BACKUP_NATIVE_BIN:-}" ] && [ -f "$BACKUP_NATIVE_BIN" ]; then
     cand="$BACKUP_NATIVE_BIN"
   else
     case "$(uname -m 2>/dev/null || echo unknown)" in
@@ -56,9 +64,23 @@ resolve_native_tool() {
       aarch64|arm64) cand="$repo_root/assets/native/backup-tool-arm64" ;;
     esac
   fi
-  if [ -n "$cand" ] && [ -x "$cand" ] && "$cand" version >/dev/null 2>&1; then
+  [ -n "$cand" ] && [ -f "$cand" ] || return 1
+  if [ ! -x "$cand" ]; then
+    chmod +x "$cand" 2>/dev/null || true
+  fi
+  if [ ! -x "$cand" ] && [ -r "$cand" ]; then
+    native_tool_tmp="$(mktemp "${TMPDIR:-/tmp}/backup-tool.XXXXXX" 2>/dev/null || true)"
+    if [ -n "$native_tool_tmp" ] && cp "$cand" "$native_tool_tmp" 2>/dev/null && chmod +x "$native_tool_tmp" 2>/dev/null; then
+      cand="$native_tool_tmp"
+    fi
+  fi
+  if [ -x "$cand" ] && "$cand" version >/dev/null 2>&1; then
     native_tool="$cand"
     return 0
+  fi
+  if [ -n "$native_tool_tmp" ]; then
+    rm -f "$native_tool_tmp" 2>/dev/null || true
+    native_tool_tmp=""
   fi
   return 1
 }
@@ -71,6 +93,8 @@ profile_valid() {
   [ -n "$(find "$1" -mindepth 2 -maxdepth 2 -name prefs.js -print -quit 2>/dev/null)" ]
 }
 
+failed=0
+
 restore_one() {
   label="$1"; bak="$2"; live="$3"
   if profile_valid "$live" && [ "$force" != "1" ]; then
@@ -79,12 +103,14 @@ restore_one() {
   fi
   if [ ! -s "$bak" ]; then
     echo "[restore-firefox] $label: no backup at $bak, skipping"
+    [ "$strict" = "1" ] && failed=1
     return 0
   fi
   parent="$(dirname "$live")"
   mkdir -p "$parent" 2>/dev/null || true
   if [ ! -w "$parent" ]; then
     echo "[restore-firefox] $label: profile parent dir not writable, skipping ($parent)" >&2
+    [ "$strict" = "1" ] && failed=1
     return 0
   fi
   # Encrypted archive (FNBK1 header)? Decrypt to a plain temp file
@@ -101,32 +127,59 @@ restore_one() {
   if [ "$encrypted" = "1" ]; then
     if [ -z "$native_tool" ] || [ -z "${BACKUP_PASSPHRASE:-}" ]; then
       echo "[restore-firefox] $label: backup terenkripsi tapi native backup-tool/BACKUP_PASSPHRASE tidak tersedia, melewati" >&2
+      failed=1
       return 0
     fi
     plain_bak="$(mktemp "$parent/.firefox-restore-plain.XXXXXX" 2>/dev/null || true)"
     if [ -z "$plain_bak" ] || ! "$native_tool" decrypt "$bak" "$plain_bak"; then
       echo "[restore-firefox] $label: decrypt backup gagal, melewati" >&2
       [ -n "$plain_bak" ] && rm -f "$plain_bak"
+      failed=1
       return 0
     fi
     chmod 600 "$plain_bak" 2>/dev/null || true
     effective_bak="$plain_bak"
   fi
-  # Refuse archives with absolute or parent-escaping entries.
-  if tar -tzf "$effective_bak" 2>/dev/null | grep -Eq '(^|/)\.\.(/|$)|^/'; then
+  # Validate archive is readable and refuse absolute/parent-escaping entries.
+  listing="$(tar -tzf "$effective_bak" 2>/dev/null)"
+  if [ $? -ne 0 ] || [ -z "$listing" ]; then
+    echo "[restore-firefox] $label: invalid or unreadable tar archive ($bak)" >&2
+    [ -n "$plain_bak" ] && rm -f "$plain_bak"
+    failed=1
+    return 0
+  fi
+  if printf '%s\n' "$listing" | grep -Eq '(^|/)\.\.(/|$)|^/'; then
     echo "[restore-firefox] $label: unsafe entries in $bak, refusing to extract" >&2
     [ -n "$plain_bak" ] && rm -f "$plain_bak"
+    failed=1
     return 0
   fi
   tmpdir="$(mktemp -d "$parent/.firefox-restore.XXXXXX" 2>/dev/null || true)"
   if [ -z "$tmpdir" ]; then
     echo "[restore-firefox] $label: mktemp failed in $parent" >&2
+    [ -n "$plain_bak" ] && rm -f "$plain_bak"
+    failed=1
     return 0
   fi
-  if ! tar -xzf "$effective_bak" -C "$tmpdir" 2>/dev/null || [ ! -s "$tmpdir/firefox/profiles.ini" ]; then
-    echo "[restore-firefox] $label: extract failed, serve will start with a fresh profile" >&2
+  if ! tar -xzf "$effective_bak" -C "$tmpdir" 2>/dev/null; then
+    echo "[restore-firefox] $label: extract failed, existing profile left untouched" >&2
     rm -rf "$tmpdir"
     [ -n "$plain_bak" ] && rm -f "$plain_bak"
+    failed=1
+    return 0
+  fi
+  extracted_dir=""
+  if [ -s "$tmpdir/firefox/profiles.ini" ]; then
+    extracted_dir="$tmpdir/firefox"
+  else
+    found_ini="$(find "$tmpdir" -mindepth 2 -maxdepth 2 -name profiles.ini -size +0c -print -quit 2>/dev/null || true)"
+    [ -n "$found_ini" ] && extracted_dir="$(dirname "$found_ini")"
+  fi
+  if [ -z "$extracted_dir" ]; then
+    echo "[restore-firefox] $label: extracted archive missing profiles.ini, existing profile left untouched" >&2
+    rm -rf "$tmpdir"
+    [ -n "$plain_bak" ] && rm -f "$plain_bak"
+    failed=1
     return 0
   fi
   if [ -e "$live" ]; then
@@ -134,14 +187,15 @@ restore_one() {
     # Stub mode (invalid profile): plain replace, as upstream.
     if profile_valid "$live"; then
       aside="$live.pre-restore-$(date +%Y%m%d%H%M%S)"
+      [ -e "$aside" ] && aside="${aside}-$$"
       mv "$live" "$aside"
       echo "[restore-firefox] $label: previous profile moved aside to $aside"
     else
       rm -rf "$live"
     fi
   fi
-  mv "$tmpdir/firefox" "$live"
-  rmdir "$tmpdir" 2>/dev/null || rm -rf "$tmpdir"
+  mv "$extracted_dir" "$live"
+  rm -rf "$tmpdir"
   [ -n "$plain_bak" ] && rm -f "$plain_bak"
   echo "[restore-firefox] $label: restored $bak -> $live ($(du -sh "$live" 2>/dev/null | cut -f1))"
 }
@@ -185,4 +239,7 @@ else
   restore_one "firefox" "$bak" "$target"
 fi
 
+if [ "$strict" = "1" ] && [ "$failed" != "0" ]; then
+  exit 1
+fi
 exit 0

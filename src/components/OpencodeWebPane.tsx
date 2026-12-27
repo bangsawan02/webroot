@@ -23,7 +23,7 @@ interface OpencodeWebPaneProps {
   onStopServer: () => void;
   onRestartServer: (scope?: 'host' | 'vm') => void;
   onDbBackup: () => void;
-  onDbRestore: () => void;
+  onDbRestore: (force: boolean) => void;
   onSwitchToTerminal: () => void;
 }
 
@@ -170,38 +170,75 @@ export function OpencodeWebPane({
 
       {/* DB session backup / restore bar */}
       {installed && (
-        <div className="shrink-0 px-3 py-2 border-b border-slate-800/80 bg-[#0D1219] flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs">
-          <span className="inline-flex items-center gap-1.5 text-slate-300 min-w-0">
-            <Database className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-            <span className="truncate">
-              DB: {dbBackup?.archiveExists ? `${formatBytes(dbBackup.archiveBytes || 0)}${dbBackup.archiveUpdatedAt ? ` · ${new Date(dbBackup.archiveUpdatedAt).toLocaleString()}` : ''}` : 'belum ada arsip'}
-              {dbBackup?.liveDbPath ? ` · live ${dbBackup.liveDbPath}` : ''}
+        <div className="shrink-0 px-3 py-2 border-b border-slate-800/80 bg-[#0D1219] text-xs space-y-1.5">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+            <span className="inline-flex items-center gap-1.5 text-slate-300 min-w-0">
+              <Database className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <span className="truncate">
+                DB: {dbBackup?.archiveExists ? `${formatBytes(dbBackup.archiveBytes || 0)}${dbBackup.archiveUpdatedAt ? ` · ${new Date(dbBackup.archiveUpdatedAt).toLocaleString()}` : ''}` : 'belum ada arsip'}
+                {dbBackup?.liveDbPath ? ` · live ${dbBackup.liveDbExists ? 'ada' : 'belum ada'} (${dbBackup.liveDbPath})` : ''}
+                {dbBackup?.repoIsGit === false ? ' · lokal saja (non-git)' : ''}
+              </span>
             </span>
-          </span>
-          {dbBusy && <span className="text-amber-400">Backup/restore berjalan...</span>}
-          {!dbBusy && dbBackup?.error && <span className="text-red-400">{dbBackup.error}</span>}
-          {!dbBusy && dbBackup?.lastResult && <span className="text-emerald-400">{dbBackup.lastResult}</span>}
-          <span className="flex items-center gap-1.5 ml-auto shrink-0">
-            <button
-              type="button"
-              disabled={busy || dbBusy}
-              onClick={onDbBackup}
-              title="Backup online DB sesi OpenCode ke opencode.db.bak, commit + push"
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-medium transition-colors cursor-pointer whitespace-nowrap"
-            >
-              <Database className="w-3 h-3" />
-              Backup DB
-            </button>
-            <button
-              type="button"
-              disabled={busy || dbBusy || serverStatus === 'running' || serverStatus === 'starting'}
-              onClick={onDbRestore}
-              title={serverStatus === 'running' || serverStatus === 'starting' ? 'Hentikan serve terlebih dahulu' : 'Pulihkan DB dari arsip opencode.db.bak'}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-700 hover:bg-slate-800 disabled:opacity-50 text-slate-200 transition-colors cursor-pointer whitespace-nowrap"
-            >
-              Restore DB
-            </button>
-          </span>
+            <span className="flex items-center gap-1.5 ml-auto shrink-0">
+              <button
+                type="button"
+                disabled={busy || dbBusy || dbBackup?.liveDbExists === false}
+                onClick={onDbBackup}
+                title={
+                  dbBackup?.liveDbExists === false
+                    ? 'Belum ada opencode.db live. Jalankan OpenCode sekali terlebih dahulu.'
+                    : 'Backup online DB sesi OpenCode ke opencode.db.bak (commit + push bila repo git tersedia)'
+                }
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-medium transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Database className="w-3 h-3" />
+                Backup DB
+              </button>
+              <button
+                type="button"
+                disabled={busy || dbBusy || !dbBackup?.archiveExists || serverStatus === 'running' || serverStatus === 'starting'}
+                onClick={() => onDbRestore(false)}
+                title={
+                  !dbBackup?.archiveExists
+                    ? 'Belum ada arsip opencode.db.bak'
+                    : serverStatus === 'running' || serverStatus === 'starting'
+                      ? 'Hentikan serve terlebih dahulu'
+                      : 'Pulihkan DB dari arsip opencode.db.bak (DB live yang valid tetap dipertahankan)'
+                }
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-700 hover:bg-slate-800 disabled:opacity-50 text-slate-200 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                Restore DB
+              </button>
+              <button
+                type="button"
+                disabled={busy || dbBusy || !dbBackup?.archiveExists || serverStatus === 'running' || serverStatus === 'starting'}
+                onClick={() => onDbRestore(true)}
+                title={
+                  !dbBackup?.archiveExists
+                    ? 'Belum ada arsip opencode.db.bak'
+                    : serverStatus === 'running' || serverStatus === 'starting'
+                      ? 'Hentikan serve terlebih dahulu'
+                      : 'Paksa timpa DB live dari arsip (DB lama dipindah ke *.pre-restore-*)'
+                }
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-amber-900/70 hover:bg-amber-950/60 disabled:opacity-50 text-amber-300 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                Paksa Restore
+              </button>
+            </span>
+          </div>
+          {dbBusy && <div className="text-amber-400">Backup/restore berjalan...</div>}
+          {!dbBusy && dbBackup?.error && <div className="text-red-400 break-words">{dbBackup.error}</div>}
+          {!dbBusy && dbBackup?.lastResult && <div className="text-emerald-400 break-words">{dbBackup.lastResult}</div>}
+          {dbBackup && dbBackup.output.length > 0 && (dbBusy || dbBackup.error || dbBackup.lastResult) && (
+            <div className="rounded border border-slate-800 bg-[#090C10] px-2 py-1 font-mono text-[10px] leading-relaxed text-slate-400 max-h-20 overflow-y-auto console-scroll">
+              {dbBackup.output.slice(-6).map((line, idx) => (
+                <div key={`${idx}-${line}`} className="break-words">
+                  {line}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
