@@ -10,7 +10,13 @@
 # run as a non-root user (appuser, no sudo), so here the on-demand step
 # is wired into prestart/predev BEFORE sync-repo, best-effort:
 #   - git present  -> just ensure the git workspace dir + safe.directory
-#   - git missing  -> try to install it, but only as root / with sudo;
+#   - git missing  -> first try a shim in node_modules/.bin pointing
+#                     at the FreeRoot VM rootfs git (same Ubuntu 22.04
+#                     base; recreated every prestart because redeploys
+#                     wipe node_modules/.bin extras — this is what
+#                     makes host sync/backup work in the prod
+#                     container where we run non-root without sudo)
+#   - still missing -> try to install it, but only as root / with sudo;
 #                     otherwise warn and exit 0 so sync-repo's tarball
 #                     fallback (needs SYNC_REPO_URL) takes over
 # Never fails the boot (exit 0 always), like sync-repo/restore-firefox.
@@ -45,6 +51,35 @@ if command -v git >/dev/null 2>&1; then
     fi
   fi
   echo "[on-demand-git] ok: git ($(command -v git)) — $(git --version), dir $git_dir"
+  exit 0
+fi
+
+# VM shim fallback: the VM rootfs carries a git binary once the
+# in-VM git on-demand has run. Point a shim in node_modules/.bin
+# (already on PATH for npm scripts and the applet server) at it,
+# with GIT_EXEC_PATH/LD_LIBRARY_PATH into the VM rootfs (the Debian
+# git binary has a hardcoded /usr prefix). Best-effort: any failure
+# falls through to the apt path below.
+repo_root="$(CDPATH= cd -- "$(dirname "$0")/.." 2>/dev/null && pwd)"
+try_vm_git_shim() {
+  vm_root="${FREEROOT_DIR:-/tmp/freeroot-vm}"
+  vm_git="$vm_root/usr/bin/git"
+  [ -x "$vm_git" ] || return 1
+  shim_dir="$repo_root/node_modules/.bin"
+  mkdir -p "$shim_dir" 2>/dev/null || return 1
+  [ -w "$shim_dir" ] || return 1
+  {
+    printf '%s\n' '#!/bin/sh'
+    printf '%s\n' '# Auto-created by scripts/on-demand-git.sh (prestart) — do not edit by hand.'
+    printf '%s\n' 'vm_root="${FREEROOT_DIR:-/tmp/freeroot-vm}"'
+    printf '%s\n' 'exec env GIT_EXEC_PATH="$vm_root/usr/lib/git-core" GIT_TEMPLATE_DIR="$vm_root/usr/share/git-core/templates" LD_LIBRARY_PATH="$vm_root/usr/lib/x86_64-linux-gnu:$vm_root/lib/x86_64-linux-gnu" "$vm_root/usr/bin/git" "$@"'
+  } > "$shim_dir/git" 2>/dev/null || return 1
+  chmod +x "$shim_dir/git" 2>/dev/null || return 1
+  "$shim_dir/git" --version >/dev/null 2>&1 || return 1
+  return 0
+}
+if try_vm_git_shim; then
+  echo "[on-demand-git] ok: git via VM shim ($("$repo_root/node_modules/.bin/git" --version 2>/dev/null)), dir $git_dir"
   exit 0
 fi
 

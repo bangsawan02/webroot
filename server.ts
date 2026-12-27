@@ -466,6 +466,19 @@ async function waitUntil(predicate: () => boolean, timeoutMs: number): Promise<b
 // dipasang dari klik manual di panel Desktop, seperti OpenCode.
 // VM_AUTO_INSTALL=0 mematikan seluruhnya; tombol manual di UI tetap
 // berfungsi sebagai retry.
+function runHostShellScriptBestEffort(scriptName: string): Promise<number> {
+  const scriptPath = path.join(__dirname, 'scripts', scriptName);
+  return new Promise((resolve) => {
+    try {
+      const proc = spawn('sh', [scriptPath], { cwd: __dirname, stdio: 'ignore' });
+      proc.on('error', () => resolve(1));
+      proc.on('close', (code) => resolve(code ?? 0));
+    } catch {
+      resolve(1);
+    }
+  });
+}
+
 async function autoProvisionVm(reason: string): Promise<void> {
   if (process.env.VM_AUTO_INSTALL === '0') return;
   if (!isVmInstalled()) return;
@@ -515,6 +528,10 @@ async function autoProvisionVm(reason: string): Promise<void> {
     }
     const afterGit = getGitOnDemandState();
     console.log(`[auto-provision] tahap 1 selesai: git=${afterGit.gitInstalled} apt-utils=${afterGit.aptUtilsInstalled}${afterGit.error ? ` error=${afterGit.error}` : ''}`);
+    // Segarkan shim git host sekarang setelah git VM terpasang:
+    // prestart bikin shim hanya bila VM git sudah ada saat boot;
+    // instalasi VM pertama di sesi ini baru saja memasangnya.
+    await runHostShellScriptBestEffort('on-demand-git.sh');
     console.log(`[auto-provision] selesai (${reason}) — desktop tidak auto, pasang manual dari panel Desktop bila perlu`);
   } finally {
     autoProvisionRunning = false;
