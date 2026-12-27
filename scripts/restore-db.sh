@@ -30,13 +30,25 @@
 # Env (same names/defaults as scripts/backup-db.sh):
 #   FREEROOT_DIR             FreeRoot VM rootfs (default /tmp/freeroot-vm)
 #   OPENCODE_LOKAL_DB        live DB path   (default: VM rootfs DB; unset = also try $HOME, /root and /www-data-home)
-#   OPENCODE_LOKAL_DB_BAK    backup in repo (default <repo>/opencode.db.bak)
+#   OPENCODE_LOKAL_DB_BAK    backup in repo (default <repo>/opencode.db.bak;
+#                            unset = prefer origin/db-backup orphan branch)
+#   OPENCODE_DB_BACKUP_BRANCH orphan backup branch name (default db-backup)
 set -u
 # See backup-db.sh: keep musl LD_LIBRARY_PATH pollution away from glibc tools.
 unset LD_LIBRARY_PATH 2>/dev/null || true
 
 script_dir="$(CDPATH= cd -- "$(dirname "$0")" 2>/dev/null && pwd)"
 repo_root="$(CDPATH= cd -- "$script_dir/.." 2>/dev/null && pwd)"
+
+# safe.directory via env (same handling as backup-db.sh) so the
+# origin fetch below works regardless of repo ownership vs $HOME.
+if [ -n "$repo_root" ]; then
+  _gc_n="${GIT_CONFIG_COUNT:-0}"
+  export GIT_CONFIG_COUNT=$((_gc_n + 1))
+  export "GIT_CONFIG_KEY_$_gc_n=safe.directory"
+  export "GIT_CONFIG_VALUE_$_gc_n=$repo_root"
+  unset _gc_n
+fi
 
 # Native backup-tool (assets/native/) preferred over python3 when it
 # runs on this architecture. BACKUP_NATIVE_BIN overrides the choice.
@@ -177,6 +189,43 @@ PY
 
 lokal_bak="${OPENCODE_LOKAL_DB_BAK:-$repo_root/opencode.db.bak}"
 freeroot_dir="${FREEROOT_DIR:-/tmp/freeroot-vm}"
+
+# Preferred archive source: the orphan db-backup branch (latest
+# pushed .bak, single-commit history — see backup-db.sh). Fetch it
+# and materialize opencode.db.bak to a temp file; fall back to the
+# worktree copy when git/fetch is unavailable or the branch does not
+# exist yet. An explicit OPENCODE_LOKAL_DB_BAK always wins.
+remote_bak_tmp=""
+if [ -z "${OPENCODE_LOKAL_DB_BAK:-}" ] && command -v git >/dev/null 2>&1 && git -C "$repo_root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  backup_branch="${OPENCODE_DB_BACKUP_BRANCH:-db-backup}"
+  remote_url="$(git -C "$repo_root" remote get-url origin 2>/dev/null || true)"
+  fetch_ok=0
+  case "$remote_url" in
+    https://github.com/*)
+      if [ -n "${GH_TOKEN:-}" ] || [ -n "${GITHUB_TOKEN:-}" ]; then
+        git -C "$repo_root" -c credential.helper='!f() { echo username=x-access-token; echo password=${GH_TOKEN:-$GITHUB_TOKEN}; }; f' fetch origin "$backup_branch" >/dev/null 2>&1 && fetch_ok=1
+      else
+        git -C "$repo_root" fetch origin "$backup_branch" >/dev/null 2>&1 && fetch_ok=1
+      fi
+      ;;
+    *)
+      git -C "$repo_root" fetch origin "$backup_branch" >/dev/null 2>&1 && fetch_ok=1
+      ;;
+  esac
+  if [ "$fetch_ok" = "1" ]; then
+    remote_sha="$(git -C "$repo_root" ls-tree "origin/$backup_branch" -- opencode.db.bak 2>/dev/null | awk '{print $3}')"
+    if [ -n "$remote_sha" ]; then
+      remote_bak_tmp="$(mktemp "${TMPDIR:-/tmp}/opencode-restore-bak.XXXXXX" 2>/dev/null || true)"
+      if [ -n "$remote_bak_tmp" ] && git -C "$repo_root" cat-file -p "$remote_sha" > "$remote_bak_tmp" 2>/dev/null && [ -s "$remote_bak_tmp" ]; then
+        lokal_bak="$remote_bak_tmp"
+        echo "[restore-db] memakai arsip dari origin/$backup_branch"
+      else
+        [ -n "$remote_bak_tmp" ] && rm -f "$remote_bak_tmp"
+        remote_bak_tmp=""
+      fi
+    fi
+  fi
+fi
 if [ -n "${OPENCODE_LOKAL_DB:-}" ]; then
   restore_one "lokal" "$lokal_bak" "$OPENCODE_LOKAL_DB"
 else
@@ -206,4 +255,5 @@ else
   done
 fi
 
+[ -n "$remote_bak_tmp" ] && rm -f "$remote_bak_tmp"
 exit 0

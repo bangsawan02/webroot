@@ -856,6 +856,9 @@ else
   opentunnel status || true
 fi
 
+# Bersihkan cache .deb apt agar rootfs tidak tumbuh permanen.
+$SUDO apt-get clean >/dev/null 2>&1 || true
+
 # ---------------------------------------------------------------------------
 log "SELESAI"
 echo "URL publik      : \${PUBLIC_URL:-((tunnel dilewati, akses lokal: http://127.0.0.1:\${KASM_PORT}))}"

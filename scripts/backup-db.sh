@@ -18,8 +18,11 @@
 # the raw files: this uses the SQLite online backup API (python3 stdlib),
 # falling back to scripts/backup-db.mjs (node:sqlite VACUUM INTO) when
 # python3 is absent, which yields a single consistent file either way.
-# Only the .bak files are committed (--only); other working-tree changes
-# are left alone. Push reuses the existing remote auth, or
+# The .bak is pushed to a dedicated ORPHAN branch (default
+# db-backup): each run force-pushes a single parentless commit whose
+# tree holds only the .bak file(s), so main history never grows with
+# multi-MB blobs every interval. Other working-tree changes on main
+# are left completely alone. Push reuses the existing remote auth, or
 # GH_TOKEN/GITHUB_TOKEN via a credential helper when the remote is a plain
 # https://github.com/... URL (same pattern as scripts/sync-repo.sh; the
 # token is expanded by the helper shell from the env, never stored).
@@ -51,7 +54,7 @@
 #   OPENCODE_DB / OPENCODE_DB_BACKUP_FILE
 #                             upstream-compatible single-DB override: if set,
 #                             back up only this pair instead of the defaults.
-#   OPENCODE_DB_BACKUP_BRANCH push branch (default: current branch, else main)
+#   OPENCODE_DB_BACKUP_BRANCH orphan backup branch name (default: db-backup)
 #   BACKUP_NATIVE_BIN       override path to native backup-tool binary
 #   BACKUP_ENCRYPTION=1     encrypt the .bak archive (native tool only,
 #                           refuses plaintext when tool/passphrase missing)
@@ -321,28 +324,56 @@ if ! git -C "$repo_root" config user.email >/dev/null 2>&1; then
   export GIT_COMMITTER_NAME="opencode-backup" GIT_COMMITTER_EMAIL="opencode-backup@localhost"
 fi
 
-# shellcheck disable=SC2086 -- word splitting of the path list is intentional
-git -C "$repo_root" add -- $dest_rels
-if git -C "$repo_root" diff --cached --quiet; then
-  echo "[backup-db] no staged changes after add, skipping commit"
-  exit "$failed"
-fi
-msg="chore(db): backup opencode session DBs $(date -u +%FT%TZ)"
-# shellcheck disable=SC2086 -- word splitting of the path list is intentional
-if ! git -C "$repo_root" commit -m "$msg" --only -- $dest_rels >/dev/null; then
-  echo "[backup-db] commit failed" >&2
-  exit 1
-fi
-echo "[backup-db] committed: $msg"
-
-branch="${OPENCODE_DB_BACKUP_BRANCH:-}"
-if [ -z "$branch" ]; then
-  branch="$(git -C "$repo_root" rev-parse --abbrev-ref HEAD 2>/dev/null || echo main)"
-  [ "$branch" = "HEAD" ] && branch="main"
-fi
+backup_branch="${OPENCODE_DB_BACKUP_BRANCH:-db-backup}"
 remote_url="$(git -C "$repo_root" remote get-url origin 2>/dev/null || true)"
 timeout_cmd=""
 command -v timeout >/dev/null 2>&1 && timeout_cmd="timeout 120"
+
+git_fetch_backup() {
+  case "$remote_url" in
+    https://github.com/*)
+      if [ -n "${GH_TOKEN:-}" ] || [ -n "${GITHUB_TOKEN:-}" ]; then
+        $timeout_cmd git -C "$repo_root" -c credential.helper='!f() { echo username=x-access-token; echo password=${GH_TOKEN:-$GITHUB_TOKEN}; }; f' fetch origin "$backup_branch" >/dev/null 2>&1
+        return $?
+      fi
+      ;;
+  esac
+  $timeout_cmd git -C "$repo_root" fetch origin "$backup_branch" >/dev/null 2>&1
+}
+
+# Unchanged check against the remote backup branch: if every dest
+# blob already matches, there is nothing to push (no orphan commit).
+remote_tree=""
+if git_fetch_backup; then
+  remote_tree="$(git -C "$repo_root" rev-parse "origin/$backup_branch^{tree}" 2>/dev/null || true)"
+fi
+unchanged=1
+for rel in $dest_rels; do
+  remote_sha="$(git -C "$repo_root" ls-tree "$remote_tree" -- "$rel" 2>/dev/null | awk '{print $3}')"
+  local_sha="$(git -C "$repo_root" hash-object "$repo_root/$rel" 2>/dev/null || true)"
+  if [ -z "$remote_sha" ] || [ "$remote_sha" != "$local_sha" ]; then unchanged=0; fi
+done
+if [ "$unchanged" = "1" ]; then
+  echo "[backup-db] remote $backup_branch already up to date, nothing to push"
+  exit "$failed"
+fi
+
+# Build a fresh orphan commit (parentless; tree holds only the
+# backup file(s)) via a temporary index, then force-push it to the
+# backup branch. Main history never grows with .bak blobs.
+tmp_index="$(mktemp 2>/dev/null || echo "$repo_root/.git/backup-db-index.$$")"
+export GIT_INDEX_FILE="$tmp_index"
+cleanup_index() { unset GIT_INDEX_FILE; rm -f "$tmp_index"; }
+git -C "$repo_root" read-tree --empty || { cleanup_index; echo "[backup-db] git read-tree failed" >&2; exit 1; }
+for rel in $dest_rels; do
+  blob_sha="$(git -C "$repo_root" hash-object -w "$repo_root/$rel")" || { cleanup_index; echo "[backup-db] git hash-object failed for $rel" >&2; exit 1; }
+  git -C "$repo_root" update-index --add --cacheinfo "100644,$blob_sha,$rel" || { cleanup_index; echo "[backup-db] git update-index failed for $rel" >&2; exit 1; }
+done
+tree_sha="$(git -C "$repo_root" write-tree)" || { cleanup_index; echo "[backup-db] git write-tree failed" >&2; exit 1; }
+msg="chore(db): backup opencode session DBs $(date -u +%FT%TZ)"
+commit_sha="$(git -C "$repo_root" commit-tree "$tree_sha" -m "$msg")" || { cleanup_index; echo "[backup-db] git commit-tree failed" >&2; exit 1; }
+cleanup_index
+echo "[backup-db] committed (orphan): $msg"
 
 # Word-splitting of $timeout_cmd below is intentional (empty when the
 # timeout binary is unavailable). The credential helper reads the token
@@ -351,34 +382,22 @@ do_push() {
   case "$remote_url" in
     https://github.com/*)
       if [ -n "${GH_TOKEN:-}" ] || [ -n "${GITHUB_TOKEN:-}" ]; then
-        $timeout_cmd git -C "$repo_root" -c credential.helper='!f() { echo username=x-access-token; echo password=${GH_TOKEN:-$GITHUB_TOKEN}; }; f' push origin "HEAD:$branch"
+        $timeout_cmd git -C "$repo_root" -c credential.helper='!f() { echo username=x-access-token; echo password=${GH_TOKEN:-$GITHUB_TOKEN}; }; f' push --force origin "$commit_sha:refs/heads/$backup_branch"
         return $?
       fi
       ;;
   esac
-  $timeout_cmd git -C "$repo_root" push origin "HEAD:$branch"
-}
-do_pull_rebase() {
-  case "$remote_url" in
-    https://github.com/*)
-      if [ -n "${GH_TOKEN:-}" ] || [ -n "${GITHUB_TOKEN:-}" ]; then
-        $timeout_cmd git -C "$repo_root" -c credential.helper='!f() { echo username=x-access-token; echo password=${GH_TOKEN:-$GITHUB_TOKEN}; }; f' pull --rebase origin "$branch"
-        return $?
-      fi
-      ;;
-  esac
-  $timeout_cmd git -C "$repo_root" pull --rebase origin "$branch"
+  $timeout_cmd git -C "$repo_root" push --force origin "$commit_sha:refs/heads/$backup_branch"
 }
 
 if do_push; then
-  echo "[backup-db] pushed to origin/$branch"
+  echo "[backup-db] pushed to origin/$backup_branch"
   exit "$failed"
 fi
-echo "[backup-db] push failed; trying one fetch + rebase + push" >&2
-if do_pull_rebase >/dev/null 2>&1 && do_push; then
-  echo "[backup-db] pushed to origin/$branch after rebase"
+echo "[backup-db] push failed; retrying once after fetch" >&2
+if git_fetch_backup && do_push; then
+  echo "[backup-db] pushed to origin/$backup_branch after retry"
   exit "$failed"
 fi
-git -C "$repo_root" rebase --abort >/dev/null 2>&1 || true
-echo "[backup-db] push still failing; backup commit stays local (next run retries)" >&2
+echo "[backup-db] push still failing; backup stays local, remote unchanged (next run retries)" >&2
 exit 1

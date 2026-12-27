@@ -200,6 +200,9 @@ fi
 
 echo "[on-demand] ok: git ($(command -v git)) — $(git --version)"
 echo "[on-demand] ok: apt-utils terpasang, git dir siap: $GIT_DIR"
+# Bersihkan cache .deb supaya rootfs VM tidak tumbuh permanen
+# (terukur ~250 MB) di disk container yang kecil.
+apt-get clean >/dev/null 2>&1 || true
 `;
 }
 

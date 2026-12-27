@@ -9,6 +9,7 @@
     "clean": "rm -rf dist server.js",
     "dev": "tsx server.ts",
     "lint": "tsc --noEmit",
+    "prune-prod": "npm prune --omit=dev",
     "on-demand-git": "sh scripts/on-demand-git.sh",
     "predev": "sh scripts/on-demand-git.sh \u0026\u0026 sh scripts/sync-repo.sh \u0026\u0026 sh scripts/restore-db.sh \u0026\u0026 sh scripts/restore-firefox.sh \u0026\u0026 sh server/ensure-python.sh",
     "prestart": "sh scripts/on-demand-git.sh \u0026\u0026 sh scripts/sync-repo.sh \u0026\u0026 sh scripts/restore-db.sh \u0026\u0026 sh scripts/restore-firefox.sh \u0026\u0026 sh server/ensure-python.sh",

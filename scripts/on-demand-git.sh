@@ -98,6 +98,7 @@ if command -v apt-get >/dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive
   $SUDO apt-get update -qq || true
   $SUDO apt-get install -y --no-install-recommends git || $SUDO apt-get install -y git || true
+  $SUDO apt-get clean >/dev/null 2>&1 || true
 elif command -v apk >/dev/null 2>&1; then
   $SUDO apk add --no-cache git || true
 elif command -v dnf >/dev/null 2>&1; then

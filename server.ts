@@ -460,8 +460,10 @@ async function waitUntil(predicate: () => boolean, timeoutMs: number): Promise<b
 // Pasca-publish otomatis, tanpa klik: setelah VM selesai dipasang
 // (tarball ubuntu-base selesai di-extract, event 'vm:ready') atau
 // saat server start dengan VM yang sudah ada, jalankan sekuensial:
-//   0. restore DB OpenCode + profil Firefox dari arsip repo
-//   1. apt-get update + apt-utils, git (on-demand di VM)
+//   1. apt-get update + apt-utils, git (on-demand di VM) + shim git host
+//   2. restore DB OpenCode + profil Firefox dari arsip repo
+//      (sesudah git/shim siap, supaya restore-db bisa fetch arsip
+//      dari branch orphan db-backup)
 // Desktop (KasmVNC + XFCE + Firefox) SENGAJA tidak auto: hanya
 // dipasang dari klik manual di panel Desktop, seperti OpenCode.
 // VM_AUTO_INSTALL=0 mematikan seluruhnya; tombol manual di UI tetap
@@ -492,28 +494,7 @@ async function autoProvisionVm(reason: string): Promise<void> {
   }
   autoProvisionRunning = true;
   try {
-    console.log(`[auto-provision] mulai (${reason}): restore DB/Firefox, apt update + apt-utils git (desktop manual dari panel)`);
-    // 0) Restore DB OpenCode dari arsip repo. Penting setelah hard
-    // restart + VM baru di-extract: prestart saja tidak cukup karena
-    // instalasi VM menghapus rootfs — restore di sini terjadi setelah
-    // extract selesai. DB live yang valid selalu dipertahankan oleh
-    // script, jadi ini aman di soft restart juga.
-    try {
-      await restoreOpencodeDb({ serveRunning: false });
-    } catch (err) {
-      console.error('[auto-provision] tahap restore DB gagal:', err instanceof Error ? err.message : String(err));
-    }
-    // 0.5) Restore profil Firefox dari arsip repo — alasan yang sama:
-    // restore di prestart terjadi SEBELUM VM dipasang dan hasilnya
-    // terhapus oleh instalasi VM (rm -rf rootfs). Di sini rootfs
-    // sudah ter-extract dan desktop belum jalan, jadi profil lama
-    // mendarat utuh sebelum Firefox pertama kali dibuka. Profil
-    // live yang sudah valid selalu dipertahankan oleh script.
-    try {
-      await restoreFirefoxProfile({ force: false });
-    } catch (err) {
-      console.error('[auto-provision] tahap restore Firefox gagal:', err instanceof Error ? err.message : String(err));
-    }
+    console.log(`[auto-provision] mulai (${reason}): apt update + apt-utils git, lalu restore DB/Firefox (desktop manual dari panel)`);
     if (getGitOnDemandState().busy) {
       await waitUntil(() => !getGitOnDemandState().busy, 20 * 60 * 1000);
     }
@@ -532,6 +513,28 @@ async function autoProvisionVm(reason: string): Promise<void> {
     // prestart bikin shim hanya bila VM git sudah ada saat boot;
     // instalasi VM pertama di sesi ini baru saja memasangnya.
     await runHostShellScriptBestEffort('on-demand-git.sh');
+    // 2) Restore DB OpenCode dari arsip repo (branch orphan
+    // db-backup via fetch, atau file lokal). Penting setelah hard
+    // restart + VM baru di-extract: prestart saja tidak cukup karena
+    // instalasi VM menghapus rootfs — restore di sini terjadi setelah
+    // extract selesai. DB live yang valid selalu dipertahankan oleh
+    // script, jadi ini aman di soft restart juga.
+    try {
+      await restoreOpencodeDb({ serveRunning: false });
+    } catch (err) {
+      console.error('[auto-provision] tahap restore DB gagal:', err instanceof Error ? err.message : String(err));
+    }
+    // 2.5) Restore profil Firefox dari arsip repo — alasan yang sama:
+    // restore di prestart terjadi SEBELUM VM dipasang dan hasilnya
+    // terhapus oleh instalasi VM (rm -rf rootfs). Di sini rootfs
+    // sudah ter-extract dan desktop belum jalan, jadi profil lama
+    // mendarat utuh sebelum Firefox pertama kali dibuka. Profil
+    // live yang sudah valid selalu dipertahankan oleh script.
+    try {
+      await restoreFirefoxProfile({ force: false });
+    } catch (err) {
+      console.error('[auto-provision] tahap restore Firefox gagal:', err instanceof Error ? err.message : String(err));
+    }
     console.log(`[auto-provision] selesai (${reason}) — desktop tidak auto, pasang manual dari panel Desktop bila perlu`);
   } finally {
     autoProvisionRunning = false;
