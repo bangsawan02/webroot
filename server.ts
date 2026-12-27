@@ -801,7 +801,7 @@ async function startServer() {
   app.get('/api/vm/kasmvnc/script', (_req, res) => {
     res.json({
       content: buildKasmvncInstallScript(),
-      source: '/usr/local/bin/install-kasmvnc-xfce-firefox.sh',
+      source: '/usr/local/bin/install-kasmvnc-firefox.sh',
       fromNetwork: false,
     });
   });

@@ -743,14 +743,14 @@ export default function App() {
       setScriptModal({
         loading: false,
         content: data.content || '',
-        source: data.source || '/usr/local/bin/install-kasmvnc-xfce-firefox.sh',
+        source: data.source || '/usr/local/bin/install-kasmvnc-firefox.sh',
         fromNetwork: Boolean(data.fromNetwork),
       });
     } catch {
       setScriptModal({
         loading: false,
         content: '# Gagal memuat skrip KasmVNC',
-        source: '/usr/local/bin/install-kasmvnc-xfce-firefox.sh',
+        source: '/usr/local/bin/install-kasmvnc-firefox.sh',
         fromNetwork: false,
       });
     }
@@ -1403,11 +1403,11 @@ export default function App() {
                   </div>
                 )}
 
-                {/* Desktop XFCE + Firefox + KasmVNC + OpenTunnel On-Demand */}
+                {/* Desktop Firefox + KasmVNC + OpenTunnel On-Demand */}
                 {isInstalled && (
                   <div className="space-y-2.5 pt-3 border-t border-slate-800/70">
                     <div className="flex items-center justify-between gap-2">
-                      <h2 className="text-xs font-semibold text-slate-300">Desktop (XFCE + Firefox)</h2>
+                      <h2 className="text-xs font-semibold text-slate-300">Desktop (Firefox)</h2>
                       <button
                         type="button"
                         onClick={() => void handleViewKasmvncScript()}
@@ -1505,7 +1505,7 @@ export default function App() {
                           type="button"
                           disabled={kasmBusy}
                           onClick={() => void handleRemoveKasmvnc()}
-                          title="Hapus KasmVNC + XFCE + Firefox"
+                          title="Hapus KasmVNC + Firefox"
                           className="inline-flex items-center justify-center px-2.5 py-1.5 rounded-md border border-slate-700 hover:bg-slate-800 disabled:opacity-50 text-xs text-slate-300 transition-colors cursor-pointer"
                         >
                           <Trash2 className="w-3 h-3" />
@@ -1521,7 +1521,7 @@ export default function App() {
                         className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-800/80 hover:bg-emerald-600 text-xs font-medium text-slate-100 transition-colors cursor-pointer"
                       >
                         <Monitor className="w-3.5 h-3.5" />
-                        Pasang KasmVNC + XFCE
+                        Pasang KasmVNC + Firefox
                       </button>
                     )}
                   </div>
@@ -1758,7 +1758,7 @@ export default function App() {
                 onSwitchToTerminal={() => setViewMode('terminal')}
               />
 
-              {/* On-Demand KasmVNC + XFCE + Firefox Desktop */}
+              {/* On-Demand KasmVNC + Firefox Desktop */}
               <KasmVncPane
                 active={viewMode === 'desktop'}
                 kasmvnc={status?.kasmvnc}

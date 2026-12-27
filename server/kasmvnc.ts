@@ -28,7 +28,6 @@ export type KasmvncPhase =
   | 'idle'
   | 'preparing'
   | 'installing-kasmvnc'
-  | 'installing-xfce'
   | 'configuring'
   | 'installing-firefox'
   | 'starting-vnc'
@@ -146,14 +145,13 @@ export function onKasmvncEvent(fn: (event: string, payload: unknown) => void): (
 
 function getPaths() {
   const vncserverBin = path.join(FREEROOT_DIR, 'usr', 'bin', 'kasmvncserver');
-  const startxfceBin = path.join(FREEROOT_DIR, 'usr', 'bin', 'startxfce4');
   const firefoxBin = path.join(FREEROOT_DIR, 'opt', 'firefox', 'firefox-bin');
   const kasmYaml = path.join(FREEROOT_DIR, 'root', '.vnc', 'kasmvnc.yaml');
   const metaFile = path.join(FREEROOT_DIR, 'root', '.vnc', '.freeroot-kasm.json');
-  const scriptBin = path.join(FREEROOT_DIR, 'usr', 'local', 'bin', 'install-kasmvnc-xfce-firefox.sh');
-  const scriptRoot = path.join(FREEROOT_DIR, 'root', 'install-kasmvnc-xfce-firefox.sh');
+  const scriptBin = path.join(FREEROOT_DIR, 'usr', 'local', 'bin', 'install-kasmvnc-firefox.sh');
+  const scriptRoot = path.join(FREEROOT_DIR, 'root', 'install-kasmvnc-firefox.sh');
   const opentunnelBin = path.join(FREEROOT_DIR, 'root', '.local', 'bin', 'opentunnel');
-  return { vncserverBin, startxfceBin, firefoxBin, kasmYaml, metaFile, scriptBin, scriptRoot, opentunnelBin };
+  return { vncserverBin, firefoxBin, kasmYaml, metaFile, scriptBin, scriptRoot, opentunnelBin };
 }
 
 function readMeta(): {
@@ -193,8 +191,8 @@ function writeMeta(data: {
 
 export function isKasmvncInstalled(): boolean {
   if (!isVmInstalled()) return false;
-  const { vncserverBin, startxfceBin, firefoxBin } = getPaths();
-  return fs.existsSync(vncserverBin) && fs.existsSync(startxfceBin) && fs.existsSync(firefoxBin);
+  const { vncserverBin, firefoxBin } = getPaths();
+  return fs.existsSync(vncserverBin) && fs.existsSync(firefoxBin);
 }
 
 export function getKasmvncState(): KasmvncState {
@@ -539,16 +537,16 @@ function pushLog(stream: KasmvncLog['stream'], raw: string): void {
           runtime.progress = 20;
           break;
         case 3:
-          runtime.phase = 'installing-xfce';
-          runtime.progress = 42;
+          runtime.phase = 'configuring';
+          runtime.progress = 36;
           break;
         case 4:
           runtime.phase = 'configuring';
-          runtime.progress = 56;
+          runtime.progress = 48;
           break;
         case 5:
           runtime.phase = 'configuring';
-          runtime.progress = 62;
+          runtime.progress = 58;
           break;
         case 6:
           runtime.phase = 'installing-firefox';
@@ -585,13 +583,14 @@ function pushLog(stream: KasmvncLog['stream'], raw: string): void {
 export function buildInstallScript(): string {
   return `#!/usr/bin/env bash
 # ============================================================================
-# install-kasmvnc-xfce-firefox.sh
+# install-kasmvnc-firefox.sh
 #
 # Instalasi dari nol (Ubuntu 22.04/Jammy, amd64/arm64):
 #   1. KasmVNC (vncserver web-based, port 8444)
-#   2. Desktop XFCE (ringan, --no-install-recommends)
-#   3. Firefox ESR (build resmi Mozilla di /opt, BUKAN Snap; hemat RAM)
-#   4. OpenTunnel (URL publik HTTPS -> 127.0.0.1:8444)
+#   2. Firefox ESR langsung di atas Xvnc (build resmi Mozilla di
+#      /opt, BUKAN Snap; hemat RAM) — TANPA XFCE/desktop environment:
+#      xstartup langsung menjalankan Firefox via dbus-run-session.
+#   3. OpenTunnel (URL publik HTTPS -> 127.0.0.1:8444)
 # ============================================================================
 
 set -euo pipefail
@@ -634,8 +633,9 @@ grep -qE '^[0-9.]+[[:space:]]+localhost' /etc/hosts || \\
 
 $SUDO apt-get update -qq
 $SUDO apt-get install -y -qq \\
-  curl wget ca-certificates ssl-cert bzip2 xz-utils libasound2 procps >/dev/null
-echo "Prasyarat terpasang."
+  curl wget ca-certificates ssl-cert bzip2 xz-utils libasound2 procps \\
+  dbus libgtk-3-0 libdbus-glib-1-2 libxt6 libxkbcommon0 libdrm2 libgbm1 >/dev/null
+echo "Prasyarat terpasang (termasuk deps GTK/dbus Firefox, tanpa XFCE)."
 
 # ---------------------------------------------------------------------------
 log "2/8 Download & instal KasmVNC (release terbaru dari GitHub)"
@@ -663,21 +663,15 @@ dpkg -l kasmvncserver | tail -n1
 $SUDO usermod -a -G ssl-cert "$RUN_USER" 2>/dev/null || true
 
 # ---------------------------------------------------------------------------
-log "3/8 Instal desktop XFCE (ringan)"
-$SUDO apt-get install -y -qq --no-install-recommends \\
-  xfce4-session xfwm4 xfdesktop4 xfce4-panel xfce4-settings \\
-  xfce4-appfinder thunar xfce4-terminal dbus-x11 xdg-utils >/dev/null
-command -v startxfce4 >/dev/null && echo "XFCE terpasang: $(command -v startxfce4)"
-
+log "3/8 Siapkan sesi Firefox langsung (tanpa XFCE)"
 mkdir -p "$HOME/.vnc"
-if [ -x /usr/lib/kasmvncserver/select-de.sh ]; then
-  /usr/lib/kasmvncserver/select-de.sh -s XFCE -y || true
-fi
-if [ ! -x "$HOME/.vnc/xstartup" ]; then
-  printf '#!/bin/sh\\nset -x\\nexec xfce4-session\\n' > "$HOME/.vnc/xstartup"
-  chmod +x "$HOME/.vnc/xstartup"
-  touch "$HOME/.vnc/.de-was-selected"
-fi
+# xstartup: langsung Firefox di atas Xvnc KasmVNC — tidak ada
+# window manager/desktop environment sama sekali. Selalu ditulis
+# ulang agar instalasi lama bertema XFCE ikut terganti ke mode ini
+# saat installer dijalankan lagi.
+printf '#!/bin/sh\\nset -x\\nexec dbus-run-session firefox\\n' > "$HOME/.vnc/xstartup"
+chmod +x "$HOME/.vnc/xstartup"
+touch "$HOME/.vnc/.de-was-selected"
 echo "xstartup:"; cat "$HOME/.vnc/xstartup"
 
 # ---------------------------------------------------------------------------
@@ -870,7 +864,7 @@ echo "Login KasmVNC   : user=$KASM_USER"
 if [ "$GENERATED_PASS" = "1" ]; then
   echo "Password acak   : $KASM_PASS"
 fi
-echo "Desktop         : XFCE (menu aplikasi -> Firefox Web Browser)"
+echo "Desktop         : Firefox langsung di atas KasmVNC (tanpa XFCE)"
 `;
 }
 
@@ -886,7 +880,7 @@ export function writeInstallScriptToVm(): string {
   fs.chmodSync(scriptBin, 0o755);
   fs.writeFileSync(scriptRoot, content, 'utf8');
   fs.chmodSync(scriptRoot, 0o755);
-  return '/usr/local/bin/install-kasmvnc-xfce-firefox.sh';
+  return '/usr/local/bin/install-kasmvnc-firefox.sh';
 }
 
 function getAuthHeader(): string | null {
@@ -1071,7 +1065,7 @@ export async function startKasmvncInstall(opts: KasmvncInstallOptions = {}): Pro
   runtime.publicUrl = null;
   runtime.error = null;
   runtime.logs = [];
-  pushLog('system', `Memulai instalasi KasmVNC + XFCE + Firefox (user=${kasmUser}, port=${KASMVNC_PORT})...`);
+  pushLog('system', `Memulai instalasi KasmVNC + Firefox (user=${kasmUser}, port=${KASMVNC_PORT})...`);
   emitState();
 
   writeInstallScriptToVm();
@@ -1093,7 +1087,7 @@ export async function startKasmvncInstall(opts: KasmvncInstallOptions = {}): Pro
 
   void (async () => {
     try {
-      const cmd = `. ${envVirtualPath} && rm -f ${envVirtualPath} && bash /usr/local/bin/install-kasmvnc-xfce-firefox.sh`;
+      const cmd = `. ${envVirtualPath} && rm -f ${envVirtualPath} && bash /usr/local/bin/install-kasmvnc-firefox.sh`;
       const { proc, promise } = runVmCommand(cmd, undefined, false, (stream, text) => {
         if (runtime.opToken !== token) return;
         pushLog(stream, text);
@@ -1176,7 +1170,7 @@ export function cancelKasmvncInstall(): boolean {
 
 export async function startKasmvncServer(opts: KasmvncInstallOptions = {}): Promise<KasmvncState> {
   if (!isKasmvncInstalled()) {
-    throw new Error('KasmVNC + XFCE + Firefox belum terpasang.');
+    throw new Error('KasmVNC + Firefox belum terpasang.');
   }
   if (runtime.installing) {
     throw new Error('Tunggu instalasi KasmVNC selesai terlebih dahulu.');
@@ -1335,7 +1329,7 @@ export async function resetKasmvncPassword(
   pass?: string,
 ): Promise<{ kasmvnc: KasmvncState; kasmPass: string }> {
   if (!isKasmvncInstalled()) {
-    throw new Error('KasmVNC + XFCE + Firefox belum terpasang.');
+    throw new Error('KasmVNC + Firefox belum terpasang.');
   }
   if (runtime.installing) {
     throw new Error('Tunggu instalasi KasmVNC selesai terlebih dahulu.');

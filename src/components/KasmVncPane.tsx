@@ -39,18 +39,16 @@ function formatKasmPhase(phase?: KasmvncState['phase'], step = 0): string {
       return `Langkah ${step || 1}/8 · Persiapan sistem & prasyarat...`;
     case 'installing-kasmvnc':
       return `Langkah ${step || 2}/8 · Mengunduh & memasang KasmVNC...`;
-    case 'installing-xfce':
-      return `Langkah ${step || 3}/8 · Memasang desktop XFCE ringan...`;
     case 'configuring':
-      return `Langkah ${step || 4}/8 · Konfigurasi user & kasmvnc.yaml...`;
+      return `Langkah ${step || 3}/8 · Konfigurasi sesi, user & kasmvnc.yaml...`;
     case 'installing-firefox':
-      return `Langkah ${step || 6}/8 · Mengunduh Firefox resmi Mozilla...`;
+      return `Langkah ${step || 6}/8 · Mengunduh Firefox ESR resmi Mozilla...`;
     case 'starting-vnc':
       return `Langkah ${step || 7}/8 · Menjalankan display :1 (port 8444)...`;
     case 'starting-tunnel':
       return `Langkah ${step || 8}/8 · Membuat URL publik OpenTunnel...`;
     case 'done':
-      return 'KasmVNC + XFCE + Firefox terpasang';
+      return 'KasmVNC + Firefox terpasang';
     case 'error':
       return 'Instalasi gagal';
     default:
@@ -143,7 +141,7 @@ export function KasmVncPane({
       {/* Compact utility bar */}
       <div className="shrink-0 h-9 px-3 border-b border-slate-800/70 bg-[#0B0F15] flex items-center justify-between gap-3 text-[11px] text-slate-400">
         <div className="flex items-center gap-2 min-w-0 truncate">
-          <span className="font-medium text-slate-200 whitespace-nowrap">Desktop XFCE</span>
+          <span className="font-medium text-slate-200 whitespace-nowrap">Desktop Firefox</span>
           <span aria-hidden="true">·</span>
           <span
             className={`font-mono whitespace-nowrap ${
@@ -493,11 +491,11 @@ export function KasmVncPane({
                   className="text-xl font-semibold tracking-tight text-slate-50"
                   style={{ fontFamily: 'var(--font-display)' }}
                 >
-                  Desktop XFCE + Firefox (KasmVNC)
+                  Desktop Firefox (KasmVNC)
                 </h2>
                 <p className="text-sm text-slate-400 leading-relaxed">
-                  Pasang desktop Linux grafis secara on-demand di dalam VM Ubuntu 22.04: KasmVNC (port 8444), XFCE ringan,
-                  Firefox resmi Mozilla, dan tunnel publik OpenTunnel opsional.
+                  Pasang Firefox secara on-demand di dalam VM Ubuntu 22.04 lewat KasmVNC (port 8444) — tanpa
+                  desktop environment; Firefox langsung tampil di sesi grafis, dan tunnel publik OpenTunnel opsional.
                 </p>
               </div>
 
@@ -571,7 +569,7 @@ export function KasmVncPane({
                   className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white transition-colors cursor-pointer"
                 >
                   <Download className="w-3.5 h-3.5" />
-                  Pasang KasmVNC + XFCE + Firefox
+                  Pasang KasmVNC + Firefox
                 </button>
                 <button
                   type="button"
@@ -596,7 +594,7 @@ export function KasmVncPane({
             <iframe
               key={frameKey}
               src={mountPath}
-              title="KasmVNC XFCE Desktop"
+              title="KasmVNC Firefox Desktop"
               className="w-full h-full border-0 bg-[#090C10]"
               allow="clipboard-read; clipboard-write"
             />
@@ -653,7 +651,7 @@ export function KasmVncPane({
             <div className="w-full max-w-md space-y-4 text-center">
               <div className="flex items-center justify-center gap-2 text-sm text-slate-200">
                 <Loader2 className="w-4 h-4 text-emerald-400 animate-spin" />
-                <span>Menjalankan vncserver :1 & XFCE...</span>
+                <span>Menjalankan vncserver :1 & Firefox...</span>
               </div>
               {logs.length > 0 && (
                 <div className="rounded-md border border-slate-800 bg-[#0B0F15] p-3 max-h-40 overflow-y-auto console-scroll text-left font-mono text-[11px] text-slate-400 space-y-0.5">
@@ -674,7 +672,7 @@ export function KasmVncPane({
                   className="text-xl font-semibold tracking-tight text-slate-50"
                   style={{ fontFamily: 'var(--font-display)' }}
                 >
-                  Desktop XFCE + Firefox Siap
+                  Desktop Firefox Siap
                 </h2>
                 <p className="text-sm text-slate-400 leading-relaxed">
                   {kasmvnc?.firefoxVersion ? `${kasmvnc.firefoxVersion} · ` : ''}

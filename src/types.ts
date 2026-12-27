@@ -126,7 +126,6 @@ export type KasmvncPhase =
   | 'idle'
   | 'preparing'
   | 'installing-kasmvnc'
-  | 'installing-xfce'
   | 'configuring'
   | 'installing-firefox'
   | 'starting-vnc'
