@@ -8,7 +8,7 @@ import type { Duplex } from 'node:stream';
 import type { Request, Response } from 'express';
 import { buildShellCommand, FREEROOT_DIR, isVmInstalled } from './freeroot.ts';
 import { getOpencodeStatus } from './opencode.ts';
-import { startOpencodeDbBackup } from './opencode-db.ts';
+import { getOpencodeDbState, startOpencodeDbBackup } from './opencode-db.ts';
 
 export const OPENCODE_UI_MOUNT = '/opencode-ui';
 export const OPENCODE_SERVE_HOST = '127.0.0.1';
@@ -254,6 +254,13 @@ export async function startOpencodeServer(requestedScope?: OpencodeServeScope): 
   const ocStatus = getOpencodeStatus();
   if (!ocStatus.installed) {
     throw new Error('OpenCode CLI belum terpasang di VM. Pasang terlebih dahulu.');
+  }
+  // Restore DB sedang berjalan: mulai serve sekarang bisa membuka DB
+  // yang sedang diganti di tengah jalan (TOCTOU antara cek endpoint
+  // restore dan start ini). Tolak sampai restore selesai.
+  const dbStateNow = getOpencodeDbState();
+  if (dbStateNow.busy && dbStateNow.action === 'restore') {
+    throw new Error('Restore DB OpenCode sedang berjalan. Tunggu selesai terlebih dahulu.');
   }
   const scope: OpencodeServeScope = requestedScope === 'vm' || requestedScope === 'host' ? requestedScope : runtime.scope;
   if ((runtime.status === 'running' || runtime.status === 'starting') && runtime.proc) {

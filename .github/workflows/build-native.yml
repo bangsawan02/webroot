@@ -1,0 +1,70 @@
+name: Build native backup-tool
+
+# Compile di CI (RAM container prod tidak cukup untuk cross-compile),
+# lalu commit binary amd64+arm64 balik ke assets/native/ di repo.
+# Commit bot memakai [skip ci] dan push via GITHUB_TOKEN tidak
+# memicu workflow lagi, jadi tidak ada loop.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'native/**'
+      - '.github/workflows/build-native.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-native
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build amd64 + arm64 (static)
+        run: sh native/build.sh
+
+      - name: Smoke test amd64 binary
+        run: |
+          ./assets/native/backup-tool-amd64 version
+          printf 'abc' > /tmp/abc.txt
+          test "$(./assets/native/backup-tool-amd64 hash /tmp/abc.txt)" = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+          python3 -c "import sqlite3; c=sqlite3.connect('/tmp/smoke.db'); c.execute('create table t(x)'); c.commit(); c.close()"
+          ./assets/native/backup-tool-amd64 sqlite-backup /tmp/smoke.db /tmp/smoke.bak
+          ./assets/native/backup-tool-amd64 integrity /tmp/smoke.bak
+          # Guard src == dst harus menolak tanpa menghapus sumber.
+          if ./assets/native/backup-tool-amd64 sqlite-backup /tmp/smoke.db /tmp/smoke.db; then
+            echo "FAIL: src==dst guard tidak bekerja"
+            exit 1
+          fi
+          ./assets/native/backup-tool-amd64 integrity /tmp/smoke.db
+          printf 'hello native\n' > /tmp/plain.txt
+          BACKUP_PASSPHRASE='ci-smoke' ./assets/native/backup-tool-amd64 encrypt /tmp/plain.txt /tmp/plain.enc
+          BACKUP_PASSPHRASE='ci-smoke' ./assets/native/backup-tool-amd64 decrypt /tmp/plain.enc /tmp/plain.out
+          cmp /tmp/plain.txt /tmp/plain.out
+          test -s ./assets/native/backup-tool-arm64
+          echo "smoke tests passed"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: backup-tool-${{ github.sha }}
+          path: assets/native/backup-tool-*
+
+      - name: Commit rebuilt binaries back to repo
+        run: |
+          if git diff --quiet -- assets/native; then
+            echo "binaries unchanged, nothing to commit"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add assets/native/backup-tool-amd64 assets/native/backup-tool-arm64
+          git commit -m "chore(native): rebuild backup-tool binaries [skip ci]"
+          git pull --rebase origin main
+          git push

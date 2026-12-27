@@ -992,11 +992,12 @@ function persistInternalKasmPassword(pass: string): void {
   }
 }
 
-function resolveInternalKasmPassword(explicit?: string | null): string {
+function resolveInternalKasmPassword(explicit?: string | null, opts?: { persist?: boolean }): string {
+  const persist = opts?.persist !== false;
   const manual = (explicit || '').trim();
   if (manual) {
     const clean = sanitizePassword(manual);
-    persistInternalKasmPassword(clean);
+    if (persist) persistInternalKasmPassword(clean);
     return clean;
   }
   const existing = readInternalKasmPassword();
@@ -1008,7 +1009,7 @@ function resolveInternalKasmPassword(explicit?: string | null): string {
     }
   }
   const generated = crypto.randomBytes(16).toString('hex');
-  persistInternalKasmPassword(generated);
+  if (persist) persistInternalKasmPassword(generated);
   return generated;
 }
 
@@ -1050,7 +1051,11 @@ export async function startKasmvncInstall(opts: KasmvncInstallOptions = {}): Pro
 
   const kasmUser = sanitizeSafeIdentifier(opts.kasmUser, 'kasm');
   const routeName = sanitizeSafeIdentifier(opts.routeName, 'kasmvnc');
-  const kasmPass = resolveInternalKasmPassword(opts.kasmPass);
+  // Jangan persist dulu: password baru ditulis terbukti di VM oleh
+  // installer (langkah kasmvncpasswd). Persist dilakukan di jalur
+  // sukses instalasi di bawah, supaya kegagalan di tengah tidak
+  // membuat file internal berbeda dari kasmpasswd VM.
+  const kasmPass = resolveInternalKasmPassword(opts.kasmPass, { persist: false });
   const skipTunnel = Boolean(opts.skipTunnel);
 
   const token = ++runtime.opToken;
@@ -1123,6 +1128,9 @@ export async function startKasmvncInstall(opts: KasmvncInstallOptions = {}): Pro
       runtime.progress = 100;
       runtime.serverStatus = probe.reachable ? 'running' : 'stopped';
       runtime.error = null;
+      // Instalasi terbukti memasang password ini di VM — baru sekarang
+      // aman menyimpannya sebagai password internal server.
+      persistInternalKasmPassword(kasmPass);
       writeMeta({
         kasmUser,
         publicUrl: runtime.publicUrl,

@@ -379,6 +379,8 @@ function listActiveSessions() {
 const APP_SESSION_COOKIE = 'freeroot_session';
 const APP_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const appSessions = new Map<string, number>();
+// Throttle login per IP: 5 kegagalan -> kunci 60 detik.
+const loginAttempts = new Map<string, { count: number; lockedUntil: number }>();
 
 function appPassword(): string {
   return (process.env.APP_PASSWORD || process.env.KASMVNC_PASSWORD || '').trim();
@@ -444,6 +446,7 @@ function requireAppAuth(req: express.Request, res: express.Response, next: expre
 }
 
 let autoProvisionRunning = false;
+let autoProvisionPending = false;
 
 async function waitUntil(predicate: () => boolean, timeoutMs: number): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
@@ -465,7 +468,15 @@ async function waitUntil(predicate: () => boolean, timeoutMs: number): Promise<b
 // berfungsi sebagai retry.
 async function autoProvisionVm(reason: string): Promise<void> {
   if (process.env.VM_AUTO_INSTALL === '0') return;
-  if (autoProvisionRunning || !isVmInstalled()) return;
+  if (!isVmInstalled()) return;
+  if (autoProvisionRunning) {
+    // Provision sebelumnya masih jalan (mis. reinstall VM saat boot
+    // provision belum selesai): jangan adopsi diam-diam — jadwalkan
+    // satu kali jalan ulang setelah yang sekarang selesai, supaya
+    // restore untuk rootfs baru tidak pernah ter-skip.
+    autoProvisionPending = true;
+    return;
+  }
   autoProvisionRunning = true;
   try {
     console.log(`[auto-provision] mulai (${reason}): restore DB/Firefox, apt update + apt-utils git (desktop manual dari panel)`);
@@ -507,6 +518,10 @@ async function autoProvisionVm(reason: string): Promise<void> {
     console.log(`[auto-provision] selesai (${reason}) — desktop tidak auto, pasang manual dari panel Desktop bila perlu`);
   } finally {
     autoProvisionRunning = false;
+    if (autoProvisionPending) {
+      autoProvisionPending = false;
+      void autoProvisionVm('pending-rerun').catch(() => { /* sudah dilog di dalam */ });
+    }
   }
 }
 
@@ -601,13 +616,26 @@ async function startServer() {
       return;
     }
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const attemptKey = req.ip || req.socket?.remoteAddress || 'unknown';
+    const now0 = Date.now();
+    const attempt = loginAttempts.get(attemptKey);
+    if (attempt && attempt.lockedUntil > now0) {
+      const retryAfter = Math.ceil((attempt.lockedUntil - now0) / 1000);
+      res.setHeader('Retry-After', String(retryAfter));
+      res.status(429).json({ error: 'Terlalu banyak percobaan gagal. Coba lagi nanti.', retryAfter });
+      return;
+    }
     const expected = Buffer.from(appPassword(), 'utf8');
     const candidate = Buffer.from(password, 'utf8');
     const matches = candidate.length === expected.length && crypto.timingSafeEqual(candidate, expected);
     if (!matches) {
+      const next = { count: (attempt?.count || 0) + 1, lockedUntil: 0 };
+      if (next.count >= 5) next.lockedUntil = now0 + 60 * 1000;
+      loginAttempts.set(attemptKey, next);
       res.status(401).json({ error: 'Password salah.' });
       return;
     }
+    loginAttempts.delete(attemptKey);
     const now = Date.now();
     for (const [token, expiry] of appSessions) {
       if (expiry <= now) appSessions.delete(token);
@@ -630,6 +658,11 @@ async function startServer() {
 
   // Health & VM status routes
   app.get('/api/health', (_req, res) => {
+    // Bila gate aktif, health publik hanya {ok} — jangan bocorkan detail.
+    if (appGateEnabled()) {
+      res.json({ ok: true });
+      return;
+    }
     res.json({ ok: true, installed: isVmInstalled(), sessions: sessions.size });
   });
 
@@ -1238,14 +1271,22 @@ async function startServer() {
       } catch {
         // ignore — shutdown harus tetap lanjut
       }
-      // stopOpencodeServer memicu backup DB (commit+push); beri
-      // kesempatan selesai (best effort) sebelum proses keluar.
+      // stopOpencodeServer memicu backup DB (commit+push) dan
+      // stopKasmvncServer memicu backup profil Firefox; beri
+      // keduanya kesempatan selesai (best effort) sebelum keluar.
       try {
-        await waitUntil(() => !getOpencodeDbState().busy, 30 * 1000);
+        await stopKasmvncServer();
+      } catch {
+        // ignore — shutdown harus tetap lanjut
+      }
+      try {
+        await waitUntil(
+          () => !getOpencodeDbState().busy && !getKasmvncState().firefoxBackup.busy,
+          30 * 1000,
+        );
       } catch {
         // ignore
       }
-      void stopKasmvncServer();
       killAllSessions();
       server.close(() => process.exit(0));
       setTimeout(() => process.exit(0), 5000).unref();

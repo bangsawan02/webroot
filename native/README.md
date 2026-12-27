@@ -50,4 +50,9 @@ make -C native arm64        # just the cross binary
 ```
 
 The committed binaries in `assets/native/` were produced this way.
-Rebuild and commit them whenever `backup-tool.c` changes.
+Rebuild and commit them whenever `backup-tool.c` changes. In this
+repo the binaries are normally rebuilt by GitHub Actions
+(`.github/workflows/build-native.yml` on any `native/**` change,
+which smoke-tests the amd64 binary and auto-commits the rebuilt
+binaries back with `[skip ci]`) — compiling locally in the prod
+container is intentionally avoided (RAM).

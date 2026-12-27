@@ -349,6 +349,20 @@ static int cmd_integrity(const char *path) {
 
 static int cmd_sqlite_backup(const char *src_path, const char *dst_path) {
     char src_uri[4096];
+    /* Refuse src == dst before any unlink: the dst cleanup below
+       would otherwise delete the source DB itself. */
+    {
+        char *src_real = realpath(src_path, NULL);
+        char *dst_real = realpath(dst_path, NULL);
+        int same = strcmp(src_path, dst_path) == 0 ||
+                   (src_real && dst_real && strcmp(src_real, dst_real) == 0);
+        free(src_real);
+        free(dst_real);
+        if (same) {
+            fprintf(stderr, "[backup-tool] source and destination are the same file, refusing: %s\n", src_path);
+            return 1;
+        }
+    }
     sqlite3 *src = NULL;
     sqlite3 *dst = NULL;
     sqlite3_backup *backup = NULL;

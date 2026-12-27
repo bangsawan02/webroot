@@ -16,6 +16,16 @@ if [ "${SKIP_APT:-0}" != "1" ] && command -v apt-get >/dev/null 2>&1; then
   apt-get install -y -qq gcc gcc-aarch64-linux-gnu libsqlite3-dev
   if command -v dpkg >/dev/null 2>&1; then
     dpkg --add-architecture arm64 || true
+    # ARM64 indexes live on ports.ubuntu.com (archive.ubuntu.com 404s
+    # for binary-arm64 on Ubuntu). Idempotent: only write when apt
+    # sources dir exists.
+    if [ -d /etc/apt/sources.list.d ]; then
+      printf '%s\n' \
+        'deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy main restricted universe multiverse' \
+        'deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy-updates main restricted universe multiverse' \
+        'deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy-security main restricted universe multiverse' \
+        > /etc/apt/sources.list.d/arm64-ports.list || true
+    fi
     apt-get update -qq || true
     apt-get install -y -qq libsqlite3-dev:arm64 libsqlite3-0:arm64 || true
   fi

@@ -19,7 +19,16 @@ import { FREEROOT_DIR, isVmInstalled } from './freeroot.ts';
 // ---------------------------------------------------------------------------
 
 const HOST_ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-export const OPENCODE_DB_BACKUP_FILE = path.join(HOST_ROOT_DIR, 'opencode.db.bak');
+
+function resolveArchivePath(): string {
+  const envPath = (process.env.OPENCODE_LOKAL_DB_BAK || process.env.OPENCODE_DB_BACKUP_FILE || '').trim();
+  if (envPath) {
+    return path.isAbsolute(envPath) ? envPath : path.join(HOST_ROOT_DIR, envPath);
+  }
+  return path.join(HOST_ROOT_DIR, 'opencode.db.bak');
+}
+
+export const OPENCODE_DB_BACKUP_FILE = resolveArchivePath();
 
 export type OpencodeDbAction = 'backup' | 'restore';
 

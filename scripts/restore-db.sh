@@ -62,7 +62,11 @@ resolve_native_tool || true
 live_db_valid() {
   if [ -n "$native_tool" ]; then
     "$native_tool" integrity "$1" >/dev/null 2>&1
-    return $?
+    rc=$?
+    [ "$rc" = "0" ] && return 0
+    [ "$rc" = "1" ] && return 1
+    # rc >= 2: binary tidak bisa memeriksa (mis. build tanpa SQLite)
+    # — jangan anggap DB invalid dan menimpanya; jatuh ke python3.
   fi
   # True only if python3 can open $1 read-only and integrity_check is ok
   # (schema must also be readable). A non-SQLite/garbage file fails here
