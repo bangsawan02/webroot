@@ -781,7 +781,7 @@ cat > "$WORKDIR/policies.json" <<'POLICIES'
   "policies": {
     "DisableTelemetry": true,
     "DisableFirefoxStudies": true,
-    "DisableFirefoxAccounts": true,
+    "DisableFirefoxAccounts": false,
     "DisablePocket": true,
     "DisableAppUpdate": true,
     "DisableDeveloperCommands": true,
@@ -859,7 +859,7 @@ if pgrep -f "[X]vnc :\${DISPLAY_NUM}" >/dev/null; then
   sleep 2
 fi
 rm -f "/tmp/.X\${DISPLAY_NUM}-lock" "/tmp/.X11-unix/X\${DISPLAY_NUM}"
-vncserver ":\${DISPLAY_NUM}"
+vncserver ":\${DISPLAY_NUM}" -geometry 768x1024
 sleep 2
 vncserver -list || true
 
@@ -1256,7 +1256,7 @@ export async function startKasmvncServer(opts: KasmvncInstallOptions = {}): Prom
   const startParts = [
     `vncserver -kill :${KASMVNC_DISPLAY} >/dev/null 2>&1 || true`,
     `rm -f /tmp/.X${KASMVNC_DISPLAY}-lock /tmp/.X11-unix/X${KASMVNC_DISPLAY}`,
-    `vncserver :${KASMVNC_DISPLAY}`,
+    `vncserver :${KASMVNC_DISPLAY} -geometry 768x1024`,
     hasTunnel
       ? `export PATH="/root/.local/bin:$PATH" && (pgrep -f "[o]pentunnel.*serve" >/dev/null 2>&1 || /root/.local/bin/opentunnel route add ${KASMVNC_PORT} --name ${routeName} || /root/.local/bin/opentunnel up || true)`
       : 'true',
