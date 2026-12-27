@@ -52,6 +52,11 @@
 #                             upstream-compatible single-DB override: if set,
 #                             back up only this pair instead of the defaults.
 #   OPENCODE_DB_BACKUP_BRANCH push branch (default: current branch, else main)
+#   BACKUP_NATIVE_BIN       override path to native backup-tool binary
+#   BACKUP_ENCRYPTION=1     encrypt the .bak archive (native tool only,
+#                           refuses plaintext when tool/passphrase missing)
+#   BACKUP_PASSPHRASE       encryption passphrase (env only, never argv;
+#                           set like a secret, e.g. alongside GH_TOKEN)
 set -u
 export GIT_TERMINAL_PROMPT=0
 # Shells that inherited a musl rootfs LD_LIBRARY_PATH (musl libs) can
@@ -108,6 +113,28 @@ note_changed() {
   esac
 }
 
+# Native backup-tool (assets/native/, C + static SQLite) preferred
+# over python3/node fallbacks when it runs on this architecture.
+# BACKUP_NATIVE_BIN overrides the bundled choice (testing/custom).
+native_tool=""
+resolve_native_tool() {
+  cand=""
+  if [ -n "${BACKUP_NATIVE_BIN:-}" ] && [ -x "$BACKUP_NATIVE_BIN" ]; then
+    cand="$BACKUP_NATIVE_BIN"
+  else
+    case "$(uname -m 2>/dev/null || echo unknown)" in
+      x86_64|amd64) cand="$repo_root/assets/native/backup-tool-amd64" ;;
+      aarch64|arm64) cand="$repo_root/assets/native/backup-tool-arm64" ;;
+    esac
+  fi
+  if [ -n "$cand" ] && [ -x "$cand" ] && "$cand" version >/dev/null 2>&1; then
+    native_tool="$cand"
+    return 0
+  fi
+  return 1
+}
+resolve_native_tool || true
+
 # backup_one <label> <src_db> <dest>
 backup_one() {
   label="$1"; src_db="$2"; dest="$3"
@@ -121,8 +148,36 @@ backup_one() {
     failed=1
     return 0
   fi
+  if [ "${BACKUP_ENCRYPTION:-0}" = "1" ]; then
+    if [ -z "$native_tool" ] || [ -z "${BACKUP_PASSPHRASE:-}" ]; then
+      echo "[backup-db] $label: BACKUP_ENCRYPTION=1 but native backup-tool or BACKUP_PASSPHRASE unavailable, refusing plaintext backup" >&2
+      failed=1
+      return 0
+    fi
+  fi
 
-  if command -v python3 >/dev/null 2>&1; then
+  if [ -n "$native_tool" ]; then
+    tmp="$dest.tmp.$$"
+    trap 'rm -f "$tmp"' EXIT INT TERM
+    if ! "$native_tool" sqlite-backup "$src_db" "$tmp"; then
+      echo "[backup-db] $label: native SQLite backup failed" >&2
+      failed=1
+      trap - EXIT INT TERM
+      rm -f "$tmp"
+      return 0
+    fi
+    chmod 600 "$tmp" 2>/dev/null || true
+    if [ -f "$dest" ] && cmp -s "$tmp" "$dest"; then
+      echo "[backup-db] $label: unchanged, nothing to do"
+      note_changed "$dest"
+    else
+      mv "$tmp" "$dest"
+      echo "[backup-db] $label: backed up $src_db -> $dest ($(du -h "$dest" | cut -f1)) (native backup-tool)"
+      note_changed "$dest"
+    fi
+    trap - EXIT INT TERM
+    rm -f "$tmp"
+  elif command -v python3 >/dev/null 2>&1; then
     tmp="$dest.tmp.$$"
     trap 'rm -f "$tmp"' EXIT INT TERM
     if ! python3 - "$src_db" "$tmp" <<'PY'
@@ -171,8 +226,29 @@ PY
     fi
     note_changed "$dest"
   else
-    echo "[backup-db] $label: neither python3 nor node available, cannot do online SQLite backup" >&2
+    echo "[backup-db] $label: neither native backup-tool, python3 nor node available, cannot do online SQLite backup" >&2
     failed=1
+  fi
+
+  # Optional encryption of the finished archive (native tool only).
+  # Runs after every successful branch above; dest content becomes
+  # ciphertext (FNBK1 header), restore-db.sh decrypts transparently.
+  # Random salt/nonce per run means cmp-based "unchanged" no longer
+  # applies downstream (by design — every encrypted run is a new file).
+  if [ "${BACKUP_ENCRYPTION:-0}" = "1" ] && [ "$failed" = "0" ] && [ -f "$dest" ]; then
+    enc_tmp="$dest.enc.tmp.$$"
+    if "$native_tool" encrypt "$dest" "$enc_tmp"; then
+      mv "$enc_tmp" "$dest"
+      chmod 600 "$dest" 2>/dev/null || true
+      echo "[backup-db] $label: encrypted $dest (native backup-tool)"
+    else
+      rm -f "$enc_tmp"
+      echo "[backup-db] $label: encryption failed, refusing to commit plaintext" >&2
+      failed=1
+      new_changed=""
+      for d in $changed_dests; do [ "$d" = "$dest" ] || new_changed="$new_changed $d"; done
+      changed_dests=$new_changed
+    fi
   fi
 }
 

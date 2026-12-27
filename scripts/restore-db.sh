@@ -38,7 +38,32 @@ unset LD_LIBRARY_PATH 2>/dev/null || true
 script_dir="$(CDPATH= cd -- "$(dirname "$0")" 2>/dev/null && pwd)"
 repo_root="$(CDPATH= cd -- "$script_dir/.." 2>/dev/null && pwd)"
 
+# Native backup-tool (assets/native/) preferred over python3 when it
+# runs on this architecture. BACKUP_NATIVE_BIN overrides the choice.
+native_tool=""
+resolve_native_tool() {
+  cand=""
+  if [ -n "${BACKUP_NATIVE_BIN:-}" ] && [ -x "$BACKUP_NATIVE_BIN" ]; then
+    cand="$BACKUP_NATIVE_BIN"
+  else
+    case "$(uname -m 2>/dev/null || echo unknown)" in
+      x86_64|amd64) cand="$repo_root/assets/native/backup-tool-amd64" ;;
+      aarch64|arm64) cand="$repo_root/assets/native/backup-tool-arm64" ;;
+    esac
+  fi
+  if [ -n "$cand" ] && [ -x "$cand" ] && "$cand" version >/dev/null 2>&1; then
+    native_tool="$cand"
+    return 0
+  fi
+  return 1
+}
+resolve_native_tool || true
+
 live_db_valid() {
+  if [ -n "$native_tool" ]; then
+    "$native_tool" integrity "$1" >/dev/null 2>&1
+    return $?
+  fi
   # True only if python3 can open $1 read-only and integrity_check is ok
   # (schema must also be readable). A non-SQLite/garbage file fails here
   # instead of being silently kept forever by the old non-empty test.
@@ -79,10 +104,38 @@ restore_one() {
     echo "[restore-db] $label: live DB dir not writable, skipping ($live)" >&2
     return 0
   fi
+  # Encrypted archive? Decrypt to a plain temp first (native tool +
+  # BACKUP_PASSPHRASE). Ciphertext must never fall through to the
+  # sqlite-backup/cp paths below as if it were a DB.
+  src_bak="$bak"
+  plain_tmp=""
+  encrypted=0
+  if [ -n "$native_tool" ]; then
+    "$native_tool" is-encrypted "$bak" >/dev/null 2>&1 && encrypted=1
+  elif [ "$(head -c 5 "$bak" 2>/dev/null || true)" = "FNBK1" ]; then
+    encrypted=1
+  fi
+  if [ "$encrypted" = "1" ]; then
+    if [ -z "$native_tool" ] || [ -z "${BACKUP_PASSPHRASE:-}" ]; then
+      echo "[restore-db] $label: backup terenkripsi tapi native backup-tool/BACKUP_PASSPHRASE tidak tersedia, melewati" >&2
+      return 0
+    fi
+    plain_tmp="$live.restore-plain.$$"
+    if ! "$native_tool" decrypt "$bak" "$plain_tmp"; then
+      echo "[restore-db] $label: decrypt backup gagal, melewati" >&2
+      rm -f "$plain_tmp"
+      return 0
+    fi
+    chmod 600 "$plain_tmp" 2>/dev/null || true
+    src_bak="$plain_tmp"
+  fi
   tmp="$live.restore.$$"
   ok=0
-  if command -v python3 >/dev/null 2>&1; then
-    if python3 - "$bak" "$tmp" <<'PY'
+  if [ -n "$native_tool" ]; then
+    "$native_tool" sqlite-backup "$src_bak" "$tmp" && ok=1
+  fi
+  if [ "$ok" != "1" ] && command -v python3 >/dev/null 2>&1; then
+    if python3 - "$src_bak" "$tmp" <<'PY'
 import sqlite3
 import sys
 
@@ -103,15 +156,17 @@ PY
     fi
   fi
   if [ "$ok" != "1" ]; then
-    cp "$bak" "$tmp" 2>/dev/null && ok=1
+    cp "$src_bak" "$tmp" 2>/dev/null && ok=1
   fi
   if [ "$ok" != "1" ]; then
     echo "[restore-db] $label: restore failed, serve will start fresh" >&2
     rm -f "$tmp"
+    [ -n "$plain_tmp" ] && rm -f "$plain_tmp" "$plain_tmp-wal" "$plain_tmp-shm"
     return 0
   fi
   rm -f "$live" "$live-wal" "$live-shm"
   mv "$tmp" "$live"
+  [ -n "$plain_tmp" ] && rm -f "$plain_tmp" "$plain_tmp-wal" "$plain_tmp-shm"
   chmod 600 "$live" 2>/dev/null || true
   echo "[restore-db] $label: restored $bak -> $live ($(du -h "$live" 2>/dev/null | cut -f1))"
 }

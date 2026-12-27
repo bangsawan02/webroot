@@ -74,6 +74,27 @@ if [ -n "$repo_root" ]; then
 fi
 
 # Single instance: a second run (manual + timer) just skips.
+# Native backup-tool (assets/native/) for optional archive
+# encryption; BACKUP_NATIVE_BIN overrides the bundled choice.
+native_tool=""
+resolve_native_tool() {
+  cand=""
+  if [ -n "${BACKUP_NATIVE_BIN:-}" ] && [ -x "$BACKUP_NATIVE_BIN" ]; then
+    cand="$BACKUP_NATIVE_BIN"
+  else
+    case "$(uname -m 2>/dev/null || echo unknown)" in
+      x86_64|amd64) cand="$repo_root/assets/native/backup-tool-amd64" ;;
+      aarch64|arm64) cand="$repo_root/assets/native/backup-tool-arm64" ;;
+    esac
+  fi
+  if [ -n "$cand" ] && [ -x "$cand" ] && "$cand" version >/dev/null 2>&1; then
+    native_tool="$cand"
+    return 0
+  fi
+  return 1
+}
+resolve_native_tool || true
+
 lock_dir="${XDG_STATE_HOME:-${HOME:-/root}/.local/state}"
 mkdir -p "$lock_dir" 2>/dev/null || true
 if [ -w "$lock_dir" ]; then
@@ -275,6 +296,26 @@ else
   fi
 fi
 [ "$failed" != "0" ] && exit 1
+
+# Optional encryption of the finished archive (native tool only,
+# FNBK1 header; restore-firefox.sh decrypts transparently). Refuses
+# to store plaintext when encryption was requested but unavailable.
+# Random salt/nonce means the cmp "unchanged" shortcut below will
+# (correctly) never match while encryption is on.
+if [ "${BACKUP_ENCRYPTION:-0}" = "1" ]; then
+  if [ -z "$native_tool" ] || [ -z "${BACKUP_PASSPHRASE:-}" ]; then
+    echo "[backup-firefox] BACKUP_ENCRYPTION=1 but native backup-tool or BACKUP_PASSPHRASE unavailable, refusing plaintext archive" >&2
+    exit 1
+  fi
+  enc_tmp="$tmp_archive.enc.$$"
+  if ! "$native_tool" encrypt "$tmp_archive" "$enc_tmp"; then
+    rm -f "$enc_tmp"
+    echo "[backup-firefox] encryption failed, refusing plaintext archive" >&2
+    exit 1
+  fi
+  mv "$enc_tmp" "$tmp_archive"
+  echo "[backup-firefox] archive encrypted (native backup-tool)"
+fi
 
 chmod 600 "$tmp_archive" 2>/dev/null || true
 if [ -f "$dest" ] && cmp -s "$tmp_archive" "$dest"; then

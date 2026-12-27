@@ -43,6 +43,27 @@ force=0
 script_dir="$(CDPATH= cd -- "$(dirname "$0")" 2>/dev/null && pwd)"
 repo_root="$(CDPATH= cd -- "$script_dir/.." 2>/dev/null && pwd)"
 
+# Native backup-tool (assets/native/) for decrypting encrypted
+# archives; BACKUP_NATIVE_BIN overrides the bundled choice.
+native_tool=""
+resolve_native_tool() {
+  cand=""
+  if [ -n "${BACKUP_NATIVE_BIN:-}" ] && [ -x "$BACKUP_NATIVE_BIN" ]; then
+    cand="$BACKUP_NATIVE_BIN"
+  else
+    case "$(uname -m 2>/dev/null || echo unknown)" in
+      x86_64|amd64) cand="$repo_root/assets/native/backup-tool-amd64" ;;
+      aarch64|arm64) cand="$repo_root/assets/native/backup-tool-arm64" ;;
+    esac
+  fi
+  if [ -n "$cand" ] && [ -x "$cand" ] && "$cand" version >/dev/null 2>&1; then
+    native_tool="$cand"
+    return 0
+  fi
+  return 1
+}
+resolve_native_tool || true
+
 profile_valid() {
   # True only for a real profile root: profiles.ini plus at least one
   # *.default* profile dir containing prefs.js.
@@ -66,9 +87,35 @@ restore_one() {
     echo "[restore-firefox] $label: profile parent dir not writable, skipping ($parent)" >&2
     return 0
   fi
+  # Encrypted archive (FNBK1 header)? Decrypt to a plain temp file
+  # first (native tool + BACKUP_PASSPHRASE); never feed ciphertext
+  # to tar. Without tool/passphrase, skip — boot must not fail.
+  effective_bak="$bak"
+  plain_bak=""
+  encrypted=0
+  if [ -n "$native_tool" ]; then
+    "$native_tool" is-encrypted "$bak" >/dev/null 2>&1 && encrypted=1
+  elif [ "$(head -c 5 "$bak" 2>/dev/null || true)" = "FNBK1" ]; then
+    encrypted=1
+  fi
+  if [ "$encrypted" = "1" ]; then
+    if [ -z "$native_tool" ] || [ -z "${BACKUP_PASSPHRASE:-}" ]; then
+      echo "[restore-firefox] $label: backup terenkripsi tapi native backup-tool/BACKUP_PASSPHRASE tidak tersedia, melewati" >&2
+      return 0
+    fi
+    plain_bak="$(mktemp "$parent/.firefox-restore-plain.XXXXXX" 2>/dev/null || true)"
+    if [ -z "$plain_bak" ] || ! "$native_tool" decrypt "$bak" "$plain_bak"; then
+      echo "[restore-firefox] $label: decrypt backup gagal, melewati" >&2
+      [ -n "$plain_bak" ] && rm -f "$plain_bak"
+      return 0
+    fi
+    chmod 600 "$plain_bak" 2>/dev/null || true
+    effective_bak="$plain_bak"
+  fi
   # Refuse archives with absolute or parent-escaping entries.
-  if tar -tzf "$bak" 2>/dev/null | grep -Eq '(^|/)\.\.(/|$)|^/'; then
+  if tar -tzf "$effective_bak" 2>/dev/null | grep -Eq '(^|/)\.\.(/|$)|^/'; then
     echo "[restore-firefox] $label: unsafe entries in $bak, refusing to extract" >&2
+    [ -n "$plain_bak" ] && rm -f "$plain_bak"
     return 0
   fi
   tmpdir="$(mktemp -d "$parent/.firefox-restore.XXXXXX" 2>/dev/null || true)"
@@ -76,9 +123,10 @@ restore_one() {
     echo "[restore-firefox] $label: mktemp failed in $parent" >&2
     return 0
   fi
-  if ! tar -xzf "$bak" -C "$tmpdir" 2>/dev/null || [ ! -s "$tmpdir/firefox/profiles.ini" ]; then
+  if ! tar -xzf "$effective_bak" -C "$tmpdir" 2>/dev/null || [ ! -s "$tmpdir/firefox/profiles.ini" ]; then
     echo "[restore-firefox] $label: extract failed, serve will start with a fresh profile" >&2
     rm -rf "$tmpdir"
+    [ -n "$plain_bak" ] && rm -f "$plain_bak"
     return 0
   fi
   if [ -e "$live" ]; then
@@ -94,6 +142,7 @@ restore_one() {
   fi
   mv "$tmpdir/firefox" "$live"
   rmdir "$tmpdir" 2>/dev/null || rm -rf "$tmpdir"
+  [ -n "$plain_bak" ] && rm -f "$plain_bak"
   echo "[restore-firefox] $label: restored $bak -> $live ($(du -sh "$live" 2>/dev/null | cut -f1))"
 }
 
