@@ -472,9 +472,14 @@ async function waitUntil(predicate: () => boolean, timeoutMs: number): Promise<b
 // berfungsi sebagai retry.
 function runHostShellScriptBestEffort(scriptName: string): Promise<number> {
   const scriptPath = path.join(__dirname, 'scripts', scriptName);
+  // Pastikan node_modules/.bin ada di PATH supaya script host (sync-repo)
+  // menemukan shim git VM walau server tidak diluncurkan lewat npm
+  // (di luar npm, PATH tidak otomatis memuat node_modules/.bin).
+  const binDir = path.join(__dirname, 'node_modules', '.bin');
+  const env = { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ''}` };
   return new Promise((resolve) => {
     try {
-      const proc = spawn('sh', [scriptPath], { cwd: __dirname, stdio: 'ignore' });
+      const proc = spawn('sh', [scriptPath], { cwd: __dirname, env, stdio: 'ignore' });
       proc.on('error', () => resolve(1));
       proc.on('close', (code) => resolve(code ?? 0));
     } catch {
@@ -515,6 +520,14 @@ async function autoProvisionVm(reason: string): Promise<void> {
     // prestart bikin shim hanya bila VM git sudah ada saat boot;
     // instalasi VM pertama di sesi ini baru saja memasangnya.
     await runHostShellScriptBestEffort('on-demand-git.sh');
+    // Shim git host kini segar, tapi checkout bisa masih berupa hasil
+    // fallback tarball prestart (commit crafted tanpa index/history
+    // asli) dari boot yang shim-nya gagal. Jalankan sync-repo sekarang
+    // juga supaya fetch + reset --hard ke upstream langsung terjadi
+    // di sesi yang sama, sebelum restore DB/Firefox di bawah yang
+    // bergantung pada git. Best-effort seperti prestart: sync-repo
+    // sendiri tidak pernah gagal (exit 0 walau fetch gagal).
+    await runHostShellScriptBestEffort('sync-repo.sh');
     // 2) Restore DB OpenCode dari arsip repo (branch orphan
     // db-backup via fetch, atau file lokal). Penting setelah hard
     // restart + VM baru di-extract: prestart saja tidak cukup karena
